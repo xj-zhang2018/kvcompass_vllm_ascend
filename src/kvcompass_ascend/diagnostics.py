@@ -12,6 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
+import vllm
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
@@ -27,6 +28,18 @@ from .layout import capacity_profile, resolve_dp_rank, resolve_global_dp_size
 class InspectAsyncScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        vllm_version = getattr(vllm, "__version__", None)
+        legacy = vllm_version is not None and vllm_version.split("+", 1)[0] == "0.23.0"
+        retention = os.environ.get("KVCOMPASS_HYBRID_RETENTION", "observe")
+        replacement = os.environ.get("KVCOMPASS_CACHE_REPLACEMENT", "native")
+        if legacy and (
+            retention != "observe"
+            or replacement != "native"
+            or os.environ.get("KVCOMPASS_TRACE_CHECKPOINTS", "0") == "1"
+        ):
+            raise ValueError(
+                "vLLM 0.23.0 requires observe retention, native replacement and checkpoint trace off"
+            )
         groups = []
         for index, group in enumerate(self.kv_cache_config.kv_cache_groups):
             spec = group.kv_cache_spec
@@ -59,6 +72,8 @@ class InspectAsyncScheduler(AsyncScheduler):
             else None
         )
         record = {
+            "vllm_version": vllm_version,
+            "vllm_abi": "0.23.0" if legacy else None,
             "engine_epoch": uuid.uuid4().hex,
             "engine_started_monotonic_ns": time.monotonic_ns(),
             "rank": rank,
@@ -93,7 +108,9 @@ class InspectAsyncScheduler(AsyncScheduler):
                 "hash_block_size": self.kv_cache_manager.block_pool.hash_block_size,
                 "scheduler_block_size": self.kv_cache_manager.coordinator.scheduler_block_size,
                 "hit_alignment_tokens": getattr(
-                    self.kv_cache_manager.coordinator, "_cache_hit_alignment_tokens", None
+                    self.kv_cache_manager.coordinator,
+                    "lcm_block_size" if legacy else "_cache_hit_alignment_tokens",
+                    self.kv_cache_manager.coordinator.scheduler_block_size if legacy else None,
                 ),
                 "max_num_batched_tokens": self.scheduler_config.max_num_batched_tokens,
                 "manager_classes": [
@@ -103,13 +120,11 @@ class InspectAsyncScheduler(AsyncScheduler):
                 "zero does not disable chunk-end Mamba states",
             },
         }
-        record["checkpoint_retention"] = configure_retention(
-            self, groups, os.environ.get("KVCOMPASS_HYBRID_RETENTION", "observe")
-        )
+        record["checkpoint_retention"] = configure_retention(self, groups, retention)
         record["cache_replacement"] = configure_cache_replacement(
             self,
             groups,
-            os.environ.get("KVCOMPASS_CACHE_REPLACEMENT", "native"),
+            replacement,
             float(os.environ.get("KVCOMPASS_CACHE_PROTECTED_FRACTION", "0.2")),
         )
         try:

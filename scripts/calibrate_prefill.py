@@ -5,6 +5,7 @@ import json
 import statistics
 import time
 import uuid
+from importlib import metadata
 from pathlib import Path
 
 import httpx
@@ -25,6 +26,10 @@ def main():
     if args.repeats < 1 or len(set(lengths)) < 2 or min(lengths) <= 0:
         parser.error("need positive repeats and at least two distinct positive prompt lengths")
     cfg = Config.load(args.config)
+    try:
+        vllm_version = metadata.version("vllm").split("+", 1)[0]
+    except metadata.PackageNotFoundError:
+        vllm_version = None
     measurements = []
     with httpx.Client(base_url=cfg.upstream, timeout=cfg.request_timeout_s, trust_env=False) as client:
         for rank in range(cfg.workers):
@@ -32,9 +37,8 @@ def main():
             for length in lengths:
                 samples = []
                 for _ in range(args.repeats):
-                    prompt = (
-                        uuid.uuid4().hex + "\n" + ("Calibrate cold prefill on an idle replica. " * length)
-                    )
+                    nonce = uuid.uuid4().hex
+                    prompt = nonce + "\n" + ("Calibrate cold prefill on an idle replica. " * length)
                     response = client.post("/tokenize", json={"model": cfg.served_model, "prompt": prompt})
                     response.raise_for_status()
                     tokens = response.json()["tokens"][:length]
@@ -58,7 +62,20 @@ def main():
                         response.raise_for_status()
                         for chunk in response.iter_bytes():
                             observer.feed(chunk)
-                    if observer.first_token_at is None or observer.cached != 0 or observer.error:
+                    # v0.23 omits the details object when the count is zero.
+                    implicit_zero = (
+                        vllm_version == "0.23.0"
+                        and observer.cached is None
+                        and observer.usage is not None
+                        and observer.usage.get("prompt_tokens_details") is None
+                        and observer.usage.get("prompt_tokens") == length
+                        and observer.usage.get("completion_tokens") == 1
+                    )
+                    if (
+                        observer.first_token_at is None
+                        or observer.error
+                        or not (observer.cached == 0 or implicit_zero)
+                    ):
                         raise RuntimeError("need generated token and confirmed cold cache (cached_tokens=0)")
                     elapsed = (observer.first_token_at - start) * 1000
                     samples.append(elapsed)

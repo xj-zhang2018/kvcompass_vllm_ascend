@@ -1,7 +1,7 @@
-"""Engine-local observation adapter for sparse Mamba cache events in v0.30.0.
+"""Engine-local observation adapter for sparse Mamba cache events.
 
 No cache allocation, hash-map mutation, copy, or scheduling method is changed.
-The adapter wraps two event-producing BlockPool calls on one pool instance.
+The adapter wraps event-producing BlockPool calls on one pool instance.
 """
 
 import logging
@@ -66,7 +66,7 @@ def install_pool_event_adapter(pool, checkpoint_groups, *, api=None):
         from vllm.v1.core import block_pool as api
 
     original = pool.cache_full_blocks
-    original_reuse = pool.emit_cached_block_events
+    original_reuse = getattr(pool, "emit_cached_block_events", None)
     checkpoint_groups = set(checkpoint_groups)
     pool._kvcompass_event_adapter_errors = 0
 
@@ -78,7 +78,13 @@ def install_pool_event_adapter(pool, checkpoint_groups, *, api=None):
         LOG.exception("KVCOMPASS_EVENT_ADAPTER_ERROR: discarded ambiguous observation")
 
     def normalize(events, request, first, last, size, group):
-        block_hashes = api.resolve_block_hashes(request.block_hashes, pool.hash_block_size, size)
+        if size == pool.hash_block_size:
+            block_hashes = request.block_hashes
+        elif hasattr(api, "resolve_block_hashes"):
+            block_hashes = api.resolve_block_hashes(request.block_hashes, pool.hash_block_size, size)
+        else:
+            # This is the same conversion used by v0.23 BlockPool.cache_full_blocks.
+            block_hashes = api.BlockHashListWithBlockSize(request.block_hashes, pool.hash_block_size, size)
         block_ends = {
             api.maybe_convert_block_hash(block_hashes[index]): (index + 1) * size
             for index in range(first, last)
@@ -173,6 +179,7 @@ def install_pool_event_adapter(pool, checkpoint_groups, *, api=None):
             failure()
 
     pool.cache_full_blocks = cache_full_blocks
-    pool.emit_cached_block_events = emit_cached_block_events
+    if original_reuse is not None:
+        pool.emit_cached_block_events = emit_cached_block_events
     pool._kvcompass_event_adapter_installed = True
     LOG.info("KVCOMPASS_EVENT_ADAPTER installed checkpoint_groups=%s", sorted(checkpoint_groups))

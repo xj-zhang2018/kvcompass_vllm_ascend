@@ -120,6 +120,7 @@ def native_launcher(tmp_path):
     fake.write_text(
         "import json, os, sys\nprint(json.dumps(dict(args=sys.argv[1:], "
         "plugins=os.environ.get('VLLM_PLUGINS'), global_dp=os.environ.get('KVCOMPASS_GLOBAL_DP_SIZE'), "
+        "visible=os.environ.get('ASCEND_RT_VISIBLE_DEVICES'), "
         "retired=os.environ.get('KVCOMPASS_OSCAR_ENABLED'))))\n",
         encoding="utf-8",
     )
@@ -127,7 +128,8 @@ def native_launcher(tmp_path):
     (binary / "vllm").write_text(
         '#!/usr/bin/env bash\nif [[ "$*" == "serve --help=all" ]]; then\n'
         'printf "%s\\n" --kv-events-config --enable-prompt-tokens-details --mamba-cache-mode '
-        "--device-ids --scheduler-cls --profiler-config --quantization\nexit 0\nfi\n"
+        "--scheduler-cls --profiler-config --quantization\n"
+        'if [[ "${TEST_V023:-0}" == 0 ]]; then printf "%s\\n" --device-ids; fi\nexit 0\nfi\n'
         'exec "$TEST_PYTHON" "$TEST_CAPTURE" "$@"\n',
         encoding="utf-8",
     )
@@ -203,6 +205,16 @@ def test_launcher_removes_retired_settings_preserves_native_plugins_and_exports_
     launch = json.loads(result.stdout)
     assert set(launch["plugins"].split(",")) == {"ascend", "ascend_model", "kvcompass_inprocess"}
     assert launch["global_dp"] == "2" and launch["retired"] is None
+
+
+@pytest.mark.parametrize("mode", ["off", "active"])
+def test_v023_launch_maps_full_device_list_through_ascend_environment(native_launcher, mode):
+    result = native_launcher(mode, TEST_V023="1", DEVICE_IDS="7,6,5,4,3,2,1,0")
+    assert result.returncode == 0, result.stderr
+    launch = json.loads(result.stdout)
+    assert "--device-ids" not in launch["args"]
+    assert launch["visible"] == "7,6,5,4,3,2,1,0"
+    assert launch["global_dp"] == "2"
 
 
 def test_optional_native_profiler_adds_only_its_plugin_and_preserves_space_in_path(native_launcher):

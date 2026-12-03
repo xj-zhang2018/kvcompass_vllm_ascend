@@ -38,20 +38,37 @@ CONTRACT = {
     "abort_requests_async": "5520d631921cd982d4112b5cf942b83b87612ce34abfad28f12ea251afd0ed23",
 }
 
+CONTRACT_023 = {
+    "get_core_engine_for_request": "88a71532dc137c94319fbb3b0377a78aa17cfa4d97837e3eb318d43a83e13bbf",
+    "process_engine_outputs": "a1ba1474e25930c76749f88ce6771e1d485b7b3d10c0a189ea8dfa25e717557a",
+    "abort_requests_async": CONTRACT["abort_requests_async"],
+    "__init__": "aebbf719033085b44a517d8b202432a6bb1bbe90bd95b22b910e468e451abe8a",
+    "add_request_async": "a8cda1c0cafe186be02e8600a5cb1a94b1f46919ccb1bde58c774fc0794f5f16",
+    "_ensure_stats_update_task": "ea202ad4d9e328735890eaca8cff89f4a8dae2535033bd13d9138e220ea4468a",
+    "_ensure_output_queue_task": "ed9b7caf01c9bfa074a2541d5c80427839d0075894a5e9512759b16b4be39004",
+}
+
+
+def method_digest(source):
+    node = ast.parse(textwrap.dedent(source)).body[0]
+    return hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
+
 
 def audit_client(cls):
     methods = {}
-    for name, expected in CONTRACT.items():
+    selector = method_digest(inspect.getsource(cls.get_core_engine_for_request))
+    abi = "0.23.0" if selector == CONTRACT_023["get_core_engine_for_request"] else "0.30.0"
+    contract = CONTRACT_023 if abi == "0.23.0" else CONTRACT
+    for name, expected in contract.items():
         method = getattr(cls, name)
         if hasattr(method, "__wrapped__"):
             raise RuntimeError(f"installed DP method already wrapped: {name}; retain native dispatch")
         source = inspect.getsource(method)
-        node = ast.parse(textwrap.dedent(source)).body[0]
-        digest = hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
+        digest = method_digest(source)
         methods[name] = {"ast_sha256": digest, "source_sha256": hashlib.sha256(source.encode()).hexdigest()}
         if digest != expected:
             raise RuntimeError(f"unsupported installed DP method: {name}; retain native dispatch")
-    return {"class": cls.__name__, "source_file": inspect.getfile(cls), "methods": methods}
+    return {"class": cls.__name__, "source_file": inspect.getfile(cls), "methods": methods, "vllm_abi": abi}
 
 
 def observe(runtime, method, *args):

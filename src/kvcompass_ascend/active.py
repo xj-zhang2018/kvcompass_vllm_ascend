@@ -2,6 +2,7 @@
 
 import math
 import time
+from collections import Counter
 
 from .load_model import in_scope, service_ms, v2_scope_reason
 from .native_gain import native_gain_evidence
@@ -19,25 +20,34 @@ def admission_mode(cfg):
     return "reuse_only" if cfg.affinity_max_inflight_skew is None else "reuse_and_skew"
 
 
-def native_lb_view(client):
+def native_inflight_counts(client, vllm_abi):
+    # v0.23 keeps only the native request -> EngineIdentity map for aborts.
+    counts = Counter(client.reqs_in_flight.values()) if vllm_abi == "0.23.0" else client.engine_inflight
+    return [counts[engine] for engine in client.core_engines]
+
+
+def native_lb_view(client, vllm_abi=None, counts=None):
     """Read-only prediction of the pinned selector, before it mutates counts or rotation."""
     n = len(client.core_engines)
     if len(client.lb_engines) != n or n == 0:
         raise ValueError("native load snapshot shape differs from engines")
-    waiting, running, usage, inflight, scores = [], [], [], [], []
-    for engine, row in zip(client.core_engines, client.lb_engines):
-        if len(row) != 3 or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in row):
+    legacy = vllm_abi == "0.23.0"
+    inflight = native_inflight_counts(client, vllm_abi) if counts is None else counts
+    waiting, running, usage, scores = [], [], [], []
+    for row, count in zip(client.lb_engines, inflight):
+        if len(row) != (2 if legacy else 3) or any(
+            type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in row
+        ):
             raise ValueError("invalid native load snapshot")
-        w, r, kv = row
-        count = client.engine_inflight[engine]
-        if kv > 1 or type(count) is not int or count < 0:
+        w, r = row[:2]
+        kv = None if legacy else row[2]
+        if (kv is not None and kv > 1) or type(count) is not int or count < 0:
             raise ValueError("invalid native pressure or inflight")
         waiting.append(w)
         running.append(r)
         usage.append(kv)
-        inflight.append(count)
-        score = max(client.client_count * count, w + r)
-        if w:
+        score = w * 4 + r if legacy else max(client.client_count * count, w + r)
+        if kv is not None and w:
             score += w * 6.0 * max(0.0, kv - 0.5)
         scores.append(score)
     start = client.eng_start_index % n
@@ -70,7 +80,7 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
         return evidence["gate"], detail
     if cfg.affinity_native_pressure_guard:
         detail["native_lb"] = native_view
-        if native_view is None:
+        if native_view is None or native_view["kv_usage"][rank] is None:
             return "native_pressure_unavailable", detail
         native_rank = native_view["rank"]
         detail["gain_over_native_tokens"] = effective[rank] - effective[native_rank]

@@ -39,8 +39,19 @@ def main():
     }
     result["ascend_paths"] = {k: os.environ.get(k) for k in ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME")}
     result["cann_version_files"] = {}
-    toolkit = Path(os.environ.get("ASCEND_HOME_PATH") or "/usr/local/Ascend/ascend-toolkit/latest")
-    for pattern in ("version.cfg", "*/ascend_toolkit_install.info", "*/version.info", "runtime/version.info"):
+    toolkit = Path(
+        os.environ.get("ASCEND_HOME_PATH")
+        or os.environ.get("ASCEND_TOOLKIT_HOME")
+        or "/usr/local/Ascend/ascend-toolkit/latest"
+    )
+    result["toolkit_root"] = str(toolkit.resolve())
+    version_patterns = (
+        "version.cfg",
+        "ascend_toolkit_install.info",
+        "*/ascend_toolkit_install.info",
+        "*/version.info",
+    )
+    for pattern in version_patterns:
         for path in toolkit.glob(pattern):
             if path.is_file():
                 result["cann_version_files"][str(path)] = path.read_text(errors="replace")[:16000]
@@ -51,6 +62,7 @@ def main():
         result["replacement_source_contract"] = replacement_source_audit(root)
         source_checks = {
             "entrypoints/generate/base/serving.py": ["X-data-parallel-rank"],
+            "entrypoints/openai/engine/serving.py": ["X-data-parallel-rank"],
             "distributed/kv_events.py": ["group_idx", "offset_endpoint_port", "END_SEQ"],
             "config/kv_events.py": ["replay_endpoint"],
             "v1/core/block_pool.py": ["BlockStored", "BlockRemoved", "group_idx"],
@@ -120,7 +132,7 @@ def main():
             result["npu_smi"] = {"error": repr(exc)}
     result["notes"] = [
         "devkit source version is not proof of installed CANN runtime version",
-        "target Docker CANN was confirmed as 9.2.1 by server feedback; record the actual installed runtime",
+        "the vLLM Ascend 0.23.0 Dockerfile targets CANN toolkit 9.1.0 and torch-npu 2.10.0.post4",
         "source directory names and component version.cmake do not prove the complete installed CANN version",
         "cache group IDs/modes and block sizes must come from runtime KVCacheConfig/startup logs",
         "torch +cpu is expected with torch_npu; it does not imply CPU inference",

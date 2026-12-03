@@ -73,9 +73,15 @@ def lookup_assessment(text, rows, group_kinds=None, layouts=None):
                 first_cached_tokens=first["cached_tokens"],
                 last_cached_tokens=last["cached_tokens"],
                 final_actual_local_cached_tokens=finish.get("actual_local_cached_tokens"),
-                maximum_shared_prefix_boundary=max(event["shared_prefix_boundary"] for event in events),
+                maximum_shared_prefix_boundary=max(
+                    (event["shared_prefix_boundary"] for event in events
+                     if type(event.get("shared_prefix_boundary")) is int),
+                    default=None,
+                ),
             )
         )
+    boundary_samples = [row for row in lookups if type(row.get("shared_prefix_boundary")) is int]
+    divergences = [row for row in boundary_samples if row["shared_prefix_boundary"] > row["cached_tokens"]]
     group_calls = {}
     blocked_by_checkpoint = set()
     for event in lookups:
@@ -131,12 +137,9 @@ def lookup_assessment(text, rows, group_kinds=None, layouts=None):
         "positive_first_lookup_became_zero": sum(
             r["first_cached_tokens"] > 0 and r["last_cached_tokens"] == 0 for r in samples
         ),
-        "group_divergence_observations": sum(
-            row["shared_prefix_boundary"] > row["cached_tokens"] for row in lookups
-        ),
-        "group_divergence_requests": len(
-            {row["request_id"] for row in lookups if row["shared_prefix_boundary"] > row["cached_tokens"]}
-        ),
+        "shared_boundary_observations": len(boundary_samples),
+        "group_divergence_observations": len(divergences),
+        "group_divergence_requests": len({row["request_id"] for row in divergences}),
         "group_finder_calls": group_calls,
         "group_frames_missing_or_not_invoked": sum(not r.get("group_lookups") for r in lookups),
         "full_positive_checkpoint_zero_requests": len(blocked_by_checkpoint)

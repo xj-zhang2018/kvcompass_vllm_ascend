@@ -143,7 +143,7 @@ if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 0 && "${KVCOMPASS_INPROCESS_MODE:-off}" != 
     exit 1
 fi
 help_text="$(vllm serve --help=all)"
-for option in --kv-events-config --enable-prompt-tokens-details --mamba-cache-mode --device-ids --scheduler-cls; do
+for option in --kv-events-config --enable-prompt-tokens-details --mamba-cache-mode --scheduler-cls; do
     if ! [[ "$help_text" == *"$option"* ]]; then
         echo "Installed vLLM lacks required option: $option" >&2
         exit 1
@@ -164,13 +164,19 @@ cmd=(vllm serve "$MODEL_PATH"
     --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 2411
     --api-server-count 1 --distributed-executor-backend mp
     --data-parallel-size "$DP_SIZE" --data-parallel-size-local "$DP_SIZE" --tensor-parallel-size "$TP_SIZE"
-    --device-ids "$DEVICE_IDS" --max-model-len "$MAX_MODEL_LEN"
+    --max-model-len "$MAX_MODEL_LEN"
     --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" --max-num-seqs "$MAX_NUM_SEQS"
     --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
     --enable-prefix-caching --mamba-cache-mode align
     --enable-prompt-tokens-details
     --generation-config vllm --trust-remote-code --async-scheduling)
 cmd+=("${execution[@]}")
+if [[ "$help_text" == *"--device-ids"* ]]; then
+    cmd+=(--device-ids "$DEVICE_IDS")
+else
+    # v0.23 slices the Ascend device environment when it starts each local DP rank.
+    export ASCEND_RT_VISIBLE_DEVICES="$DEVICE_IDS"
+fi
 if [[ -n "${PREFIX_CACHE_RETENTION_INTERVAL:-}" ]]; then
     [[ "$help_text" == *"--prefix-cache-retention-interval"* ]] || {
         echo "Installed vLLM lacks --prefix-cache-retention-interval" >&2; exit 1;

@@ -1,6 +1,8 @@
 # KVCompass on vLLM Ascend：单机多实例
 
-本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益；Qwen3.8-27B-W8A8 改为 DP2×TP4 后，80% 数据集 V5 对同条件 native 的单轮输出吞吐 +145.1%，50%/30% 未取得净收益。BF16 DP2×TP4 已有两次 80% 配对，均无路由收益，当前命中与驻留不足。后端仍为 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
+**`main-0.23.0` 面向 vLLM / vLLM Ascend 0.23.0 与 CANN Toolkit 9.1.0。** 启动、布局绑定、共享 β 校准和实机验证见 [0.23.0 部署手册](docs/35_vllm_023_cann_910.md)。下文的性能记录来自原 0.30.0 部署。
+
+本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益。Qwen3.8-27B-W8A8 改为 DP2×TP4 后，80% 数据集 V5 对同条件 native 的单轮输出吞吐 +145.1%，50%/30% 未取得净收益。BF16 DP2×TP4 已有两次 80% 配对，均无路由收益。原测试后端使用 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。
 
 **fix_main 当前版本 0.18.1，基于 main / 6903e6d。** 单机 HBM 计划已在代码层面补齐：四类缺陷修复、无推理 readiness、epoch 快照与连续增量恢复、实际 host 进度及独立验证的可选成本模型、exact/native 配对、稀疏成员过滤和完整内存口径。实现清单及服务器步骤见[单机 HBM 落地手册](docs/33_single_host_hbm_fix_main.md)。新成本默认关闭；本地测试不代替实机收益/精度证据。主动副本、在线 β EMA、DRAM 和跨机/地域继续暂缓。0.18.1 修复 EngineCore local DP=1 的全局契约错误，并清理旧插件安装残留；更新与验收见[修复手册](docs/34_dp_topology_and_clean_install.md)。
 

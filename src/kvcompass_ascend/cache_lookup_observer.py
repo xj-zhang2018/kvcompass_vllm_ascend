@@ -9,7 +9,7 @@ from functools import wraps
 def _group_observers(coordinator, capture):
     """Wrap the finders already called by the hybrid coordinator; issue no independent queries."""
     groups = getattr(coordinator, "attention_groups", None)
-    if not groups or any(not hasattr(group, "_replace") for group in groups):
+    if not groups or any(not hasattr(group, "_replace") and len(group) != 3 for group in groups):
         raise ValueError("group tracing requires the supported hybrid SpecGroup interface")
 
     def observed_class(original_class):
@@ -25,7 +25,7 @@ def _group_observers(coordinator, capture):
                             "group_ids": list(kwargs["kv_cache_group_ids"]),
                             "manager_class": original_class.__name__,
                             "max_length": kwargs["max_length"],
-                            "hit_tokens": result[1],
+                            "hit_tokens": hit_tokens(result, kwargs),
                         }
                     )
                 except (KeyError, TypeError, IndexError):
@@ -41,8 +41,22 @@ def _group_observers(coordinator, capture):
             },
         )
 
-    replacement = [group._replace(manager_cls=observed_class(group.manager_cls)) for group in groups]
+    replacement = []
+    for group in groups:
+        if hasattr(group, "_replace"):
+            replacement.append(group._replace(manager_cls=observed_class(group.manager_cls)))
+        else:
+            spec, group_ids, manager_cls = group
+            replacement.append((spec, group_ids, observed_class(manager_cls)))
     coordinator.attention_groups = replacement
+
+
+def hit_tokens(result, kwargs):
+    if len(result) == 2 and type(result[1]) is int:
+        return result[1]
+    spec = kwargs["kv_cache_spec"]
+    context_parallel = kwargs.get("dcp_world_size", 1) * kwargs.get("pcp_world_size", 1)
+    return len(result[0]) * spec.block_size * context_parallel
 
 
 def install_cache_lookup_observer(
@@ -69,7 +83,8 @@ def install_cache_lookup_observer(
         end = time.monotonic_ns()
         try:
             # Do not issue a second per-group lookup: even a diagnostic must preserve lookup semantics.
-            _, cached, boundary = result
+            cached = result[1]
+            boundary = result[2] if len(result) == 3 else None
             identity = request.request_id
             signature = (cached, boundary, request.num_computed_tokens, repr(groups))
             previous = seen.pop(identity, None)

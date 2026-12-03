@@ -19,6 +19,7 @@ from .active import (
     admission_mode,
     affinity_admission,
     measured_us,
+    native_inflight_counts,
     native_lb_view,
     validate_options,
 )
@@ -153,6 +154,10 @@ class InProcessRuntime:
         self.phases = PhaseReservations(self.policy)
         self.journal, self.status_path = Path(journal), Path(status_path)
         self.audit = audit
+        self.vllm_abi = audit.get("vllm_abi")
+        engine_abi = (cfg.engine_contract or {}).get("vllm_abi")
+        if engine_abi is not None and engine_abi != self.vllm_abi:
+            raise ValueError("configured engine layout ABI differs from API selector ABI")
         self.max_pending, self.journal_capacity = max_pending, journal_capacity
         self.pending = {}
         self.rows = deque()
@@ -306,11 +311,11 @@ class InProcessRuntime:
             prefix_sketch = sketch(request.prompt_token_ids, self.cfg.namespace, alignment)
             self.timings.record("prefix_sketch", (time.perf_counter_ns() - sketch_started) / 1000)
         if self.mode == "active":
-            self.policy.native_inflight = [max(0, client.engine_inflight[e]) for e in client.core_engines]
+            self.policy.native_inflight = native_inflight_counts(client, self.vllm_abi)
             self.policy.phase_load = self.phases.snapshot()
             self.policy.inflight_floor_ms = [
-                max(0, client.engine_inflight[e]) * max(1.0, self.cfg.running_ms_per_request)
-                for e in client.core_engines
+                max(0, count) * max(1.0, self.cfg.running_ms_per_request)
+                for count in self.policy.native_inflight
             ]
         decision = None
         self.policy.current_output_tokens = getattr(request.sampling_params, "max_tokens", None)
@@ -324,7 +329,7 @@ class InProcessRuntime:
         if gate is None:
             if self.mode == "active":
                 try:
-                    native_view = native_lb_view(client)
+                    native_view = native_lb_view(client, self.vllm_abi, self.policy.native_inflight)
                 except (ValueError, TypeError, AttributeError):
                     # Native-relative guards fall back without this context; never run a selector twice.
                     pass
@@ -399,7 +404,7 @@ class InProcessRuntime:
 
     def _native_counts(self, client):
         self.native_pending = len(client.reqs_in_flight)
-        self.native_engine_inflight = [client.engine_inflight[e] for e in client.core_engines]
+        self.native_engine_inflight = native_inflight_counts(client, self.vllm_abi)
         self.policy.native_inflight = list(self.native_engine_inflight)
         if self.mode == "active":
             self.policy.inflight_floor_ms = [
@@ -513,7 +518,7 @@ class InProcessRuntime:
                     first_frame_tokens=len(output.new_token_ids),
                 )
             if output.finish_reason is not None:
-                # Pinned v0.30.0 FinishReason.ERROR == 3. Aborts/errors are not cache misses.
+                # FinishReason.ERROR == 3 in the audited engine versions.
                 record["engine_error"] = output.finish_reason == 3
                 finished.add(output.request_id)
         for rid in finished:

@@ -103,6 +103,7 @@ def layout_contract(layout):
         # mp can rewrite EngineCore's data_parallel_size to one. It is not a global count.
         workers=layout.get("global_dp_size"),
         tensor_parallel_size=layout.get("tp_size"),
+        **({"vllm_abi": layout["vllm_abi"]} if layout.get("vllm_abi") else {}),
     )
 
 
