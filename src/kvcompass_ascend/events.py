@@ -409,17 +409,45 @@ class Discovery:
         }
 
 
+# vLLM v0.23.0 tags positional structs in the first slot, before the declared fields.
+V023_EVENT_FIELDS = {
+    "BlockStored": (
+        7,
+        (
+            "block_hashes", "parent_block_hash", "token_ids", "block_size", "lora_id",
+            "medium", "lora_name", "extra_keys", "group_idx", "kv_cache_spec_kind",
+            "kv_cache_spec_sliding_window",
+        ),
+    ),
+    "BlockRemoved": (2, ("block_hashes", "medium", "group_idx")),
+    "AllBlocksCleared": (0, ()),
+}
+
+
+def decode_event(event) -> dict:
+    if isinstance(event, dict):
+        return event
+    if not isinstance(event, list) or not event or not isinstance(event[0], str):
+        raise ValueError("expected a tagged cache event")
+    tag, *values = event
+    if tag not in V023_EVENT_FIELDS:
+        raise ValueError(f"unsupported positional cache event {tag!r}")
+    required, fields = V023_EVENT_FIELDS[tag]
+    if not required <= len(values) <= len(fields):
+        raise ValueError(f"invalid v0.23 cache event length for {tag}")
+    return {"type": tag, **dict(zip(fields, values))}
+
+
 def decode_batch(payload: bytes, expected_rank: int) -> list[dict]:
-    # v0.30.0 EventBatch is array_like, events are tagged maps.
     batch = msgpack.unpackb(payload, raw=False, strict_map_key=False)
     if not isinstance(batch, list) or len(batch) < 2:
         raise ValueError("expected msgspec array-like KVEventBatch")
     rank = batch[2] if len(batch) > 2 else None
     if rank != expected_rank:
         raise ValueError(f"event rank {rank!r} differs from endpoint rank {expected_rank}")
-    if not isinstance(batch[1], list) or any(not isinstance(e, dict) for e in batch[1]):
-        raise ValueError("events must be tagged maps")
-    return batch[1]
+    if not isinstance(batch[1], list):
+        raise ValueError("expected a list of tagged cache events")
+    return [decode_event(event) for event in batch[1]]
 
 
 class EventSubscriber:

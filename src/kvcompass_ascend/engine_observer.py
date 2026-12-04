@@ -66,9 +66,11 @@ def install_engine_state(
     if scheduler.vllm_config.kv_transfer_config is not None:
         raise ValueError("engine state supports standalone local HBM only")
     if converter is None:
-        import msgspec
+        from msgspec.structs import asdict
 
-        converter = msgspec.to_builtins
+        def converter(event):
+            # Named fields are stable across map/array wire formats. Keep binary hashes as bytes.
+            return {"type": type(event).__struct_config__.tag, **asdict(event)}
     registry = EngineRegistry(layout, max_nodes=max_nodes)
     pools = {scheduler.kv_cache_manager.block_pool}
     pools.update(m.block_pool for m in scheduler.kv_cache_manager.coordinator.single_type_managers)

@@ -1,11 +1,118 @@
 from types import SimpleNamespace as NS
 
+import msgpack
+import msgspec
+import pytest
 from test_engine_events import request_and_blocks
+from test_engine_state import DirectClient, cached, layout
 from test_wire import upstream_classes
 
 from kvcompass_ascend.active import native_inflight_counts, native_lb_view
 from kvcompass_ascend.cache_lookup_observer import install_cache_lookup_observer
 from kvcompass_ascend.engine_events import install_pool_event_adapter
+from kvcompass_ascend.engine_observer import install_engine_state
+from kvcompass_ascend.engine_subscriber import EngineStateSubscriber
+from kvcompass_ascend.events import Discovery, decode_batch
+from kvcompass_ascend.index import ExactIndex
+
+
+class BlockStored(msgspec.Struct, array_like=True, omit_defaults=True, tag=True):
+    block_hashes: list[int | bytes]
+    parent_block_hash: int | bytes | None
+    token_ids: list[int]
+    block_size: int
+    lora_id: int | None
+    medium: str | None
+    lora_name: str | None
+    extra_keys: list | None = None
+    group_idx: int | None = None
+    kv_cache_spec_kind: str | None = None
+    kv_cache_spec_sliding_window: int | None = None
+
+
+class BlockRemoved(msgspec.Struct, array_like=True, omit_defaults=True, tag=True):
+    block_hashes: list[int | bytes]
+    medium: str | None
+    group_idx: int | None = None
+
+
+class AllBlocksCleared(msgspec.Struct, array_like=True, tag=True):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hashes", [(1, 2), (b"root", b"child")])
+async def test_v023_engine_state_remains_available_after_first_cache_fill(cfg, hashes):
+    class Pool:
+        enable_kv_cache_events = True
+
+        def __init__(self):
+            self.kv_event_queue = []
+
+        def reset_prefix_cache(self):
+            self.kv_event_queue.append(AllBlocksCleared())
+            return True
+
+    pool = Pool()
+
+    class Manager:
+        block_pool = pool
+        coordinator = NS(single_type_managers=[NS(block_pool=pool)])
+
+        def take_events(self):
+            events, pool.kv_event_queue = pool.kv_event_queue, []
+            return events
+
+    events = [
+        BlockStored(list(hashes), None, [1, 2, 3, 4], 2, None, "GPU", None, group_idx=0),
+        BlockStored([hashes[1]], hashes[0], [3, 4], 2, None, "GPU", None, group_idx=1),
+    ]
+
+    class Scheduler:
+        vllm_config = NS(kv_transfer_config=None)
+        requests, running = {}, []
+        kv_cache_manager = Manager()
+
+        def schedule(self):
+            pool.kv_event_queue.extend(events)
+
+        def update_from_output(self):
+            pass
+
+    scheduler = Scheduler()
+    registry = install_engine_state(scheduler, layout(), start_server=False)
+    discovery = Discovery(cfg, ExactIndex(cfg.workers), require_layout=True)
+    subscriber = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))
+    await subscriber.restore()
+    assert discovery.fresh(0) and cached(discovery) == [0, 0]
+
+    scheduler.schedule()
+    assert scheduler.kv_cache_manager.take_events() == events
+    await subscriber.poll()
+    assert registry.error is None and discovery.fresh(0)
+    assert cached(discovery) == [4, 0]
+    await subscriber.restore()
+    assert cached(discovery) == [4, 0]
+
+    pool.kv_event_queue.append(BlockRemoved([hashes[1]], "GPU", 1))
+    scheduler.update_from_output()
+    await subscriber.poll()
+    assert discovery.fresh(0) and cached(discovery) == [0, 0]
+
+
+def test_v023_positional_wire_events_preserve_fields_and_binary_hashes():
+    events = [
+        BlockStored([b"child"], b"parent", [3, 4], 2, None, "GPU", None, group_idx=1),
+        BlockRemoved([b"child"], "GPU", 1),
+        AllBlocksCleared(),
+    ]
+    rows = decode_batch(msgspec.msgpack.encode([1.0, events, 2]), 2)
+    assert [row["type"] for row in rows] == ["BlockStored", "BlockRemoved", "AllBlocksCleared"]
+    assert rows[0]["block_hashes"] == [b"child"] and rows[0]["parent_block_hash"] == b"parent"
+    assert rows[0]["token_ids"] == [3, 4] and rows[0]["group_idx"] == 1
+    assert rows[1] == {"type": "BlockRemoved", "block_hashes": [b"child"], "medium": "GPU", "group_idx": 1}
+    with pytest.raises(ValueError, match="invalid v0.23 cache event length"):
+        decode_batch(msgpack.packb([1.0, [["BlockStored", []]], 2]), 2)
 
 
 def test_v023_preview_uses_two_native_counters_and_does_not_mutate_them():
