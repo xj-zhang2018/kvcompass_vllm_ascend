@@ -142,21 +142,8 @@ class Discovery:
             return
         if kind not in ("BlockStored", "BlockRemoved"):
             raise ValueError(f"unsupported event {kind!r}")
-        group = event.get("group_idx")
-        if type(group) is not int:
-            raise ValueError("event lacks group_idx; do not merge hybrid cache groups")
-        if kind == "BlockStored":
-            self.observed_groups[group] = {
-                "kind": event.get("kv_cache_spec_kind"),
-                "block_size": event.get("block_size"),
-                "medium": event.get("medium"),
-                "locality": event.get("locality"),
-            }
-        state = self.ranks[rank]
-        if group not in self.cfg.group_modes:
-            state.unknown_groups.add(group)
-            self.counters["unknown_group"] += 1
-            return
+        # The publisher can merge connector events into this batch. Their group metadata
+        # need not follow the local HBM schema.
         medium = event.get("medium")
         if (
             medium not in ("GPU", "CPU")
@@ -165,6 +152,21 @@ class Discovery:
             or (medium == "CPU" and not self.cfg.cpu_enabled)
         ):
             self.counters["unsupported_medium"] += 1
+            return
+        group = event.get("group_idx")
+        if type(group) is not int:
+            raise ValueError("event lacks group_idx; do not merge hybrid cache groups")
+        if kind == "BlockStored":
+            self.observed_groups[group] = {
+                "kind": event.get("kv_cache_spec_kind"),
+                "block_size": event.get("block_size"),
+                "medium": medium,
+                "locality": event.get("locality"),
+            }
+        state = self.ranks[rank]
+        if group not in self.cfg.group_modes:
+            state.unknown_groups.add(group)
+            self.counters["unknown_group"] += 1
             return
         if kind == "BlockRemoved":
             self.event_hash_observations[rank][group]["removed_hashes"] += len(event["block_hashes"])
@@ -443,7 +445,7 @@ def decode_batch(payload: bytes, expected_rank: int) -> list[dict]:
     if not isinstance(batch, list) or len(batch) < 2:
         raise ValueError("expected msgspec array-like KVEventBatch")
     rank = batch[2] if len(batch) > 2 else None
-    if rank != expected_rank:
+    if type(rank) is not int or rank != expected_rank:
         raise ValueError(f"event rank {rank!r} differs from endpoint rank {expected_rank}")
     if not isinstance(batch[1], list):
         raise ValueError("expected a list of tagged cache events")
@@ -485,16 +487,21 @@ class EventSubscriber:
             await socket.send_multipart([b"", (self.sequence + 1).to_bytes(8, "big")])
             while True:
                 frames = await asyncio.wait_for(socket.recv_multipart(), timeout=1.5)
-                if len(frames) != 4 or frames[0] != b"":
+                if len(frames) not in (3, 4) or frames[0] != b"":
                     raise ValueError("invalid replay envelope")
-                _, topic, seq_bytes, payload = frames
+                # v0.23 has no replay topic. A per-rank endpoint and the batch rank
+                # identify the stream; live PUB still carries a topic in both versions.
+                topic = frames[1] if len(frames) == 4 else None
+                seq_bytes, payload = frames[-2:]
+                if len(seq_bytes) != 8:
+                    raise ValueError("invalid replay sequence")
                 if seq_bytes == END_SEQ:
-                    if topic != b"" or payload != b"":
+                    if topic not in (None, b"") or payload != b"":
                         raise ValueError("invalid replay END marker")
                     self.discovery.heartbeat(self.rank)
                     return
-                if topic != self.cfg.topic.encode() or len(seq_bytes) != 8:
-                    raise ValueError("invalid replay topic/sequence")
+                if topic is not None and topic != self.cfg.topic.encode():
+                    raise ValueError("invalid replay topic")
                 sequence = int.from_bytes(seq_bytes, "big")
                 self.discovery.ranks[self.rank].recovering = True
                 if sequence > self.sequence + 1:

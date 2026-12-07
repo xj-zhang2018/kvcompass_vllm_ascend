@@ -386,6 +386,7 @@ class InProcessRuntime:
             "started": time.monotonic(),
             "actual_cached_tokens": None,
             "actual_local_cached_tokens": None,
+            "actual_external_cached_tokens": None,
             "first_token_seen": False,
             "generated_tokens": 0,
             "requested_output_tokens": getattr(request.sampling_params, "max_tokens", None),
@@ -493,6 +494,7 @@ class InProcessRuntime:
                 for target, field in (
                     ("actual_cached_tokens", "num_cached_tokens"),
                     ("actual_local_cached_tokens", "num_local_cached_tokens"),
+                    ("actual_external_cached_tokens", "num_external_cached_tokens"),
                 ):
                     value = getattr(stats, field, None)
                     if type(value) is int and value >= 0:
@@ -536,7 +538,11 @@ class InProcessRuntime:
                 and not record["engine_error"]
             ):
                 actual_decision = replace(decision, rank=record["dispatch_rank"])
-                self.policy.finish(rid, actual_decision, record["actual_cached_tokens"])
+                local_cached = record["actual_local_cached_tokens"]
+                # Only the standalone EngineState path can use an older total-only report.
+                if local_cached is None and self.cfg.engine_state_enabled:
+                    local_cached = record["actual_cached_tokens"]
+                self.policy.finish(rid, actual_decision, local_cached)
             self.emit(
                 "finish",
                 request_id=rid,
@@ -546,6 +552,7 @@ class InProcessRuntime:
                 recommended_rank=decision.rank if decision else None,
                 actual_cached_tokens=record["actual_cached_tokens"],
                 actual_local_cached_tokens=record["actual_local_cached_tokens"],
+                actual_external_cached_tokens=record["actual_external_cached_tokens"],
                 first_token_seen=record["first_token_seen"],
                 abort_requested=record["abort_requested"],
                 engine_error=record["engine_error"],

@@ -84,7 +84,8 @@ def test_original_configuration_canonical_fingerprint_is_preserved(cfg):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("previously_fresh", [False, True])
-async def test_historical_replay_cannot_renew_a_recovering_view_before_end(cfg, previously_fresh):
+@pytest.mark.parametrize("with_topic", [False, True])
+async def test_historical_replay_cannot_renew_a_recovering_view_before_end(cfg, previously_fresh, with_topic):
     discovery = Discovery(cfg, ExactIndex(2))
     if previously_fresh:
         discovery.heartbeat(0)
@@ -98,17 +99,19 @@ async def test_historical_replay_cannot_renew_a_recovering_view_before_end(cfg, 
 
         async def recv_multipart(self):
             self.count += 1
+            topic_frame = [cfg.topic.encode()] if with_topic else []
             if self.count == 1:
-                payload = msgpack.packb([1.0, [store(), store(group=1)], 0], use_bin_type=True)
-                return [b"", cfg.topic.encode(), (0).to_bytes(8, "big"), payload]
+                external = ["BlockStored", [30], None, [5, 6], 2, None, "cpu", None]
+                payload = msgpack.packb([1.0, [store(), external, store(group=1)], 0], use_bin_type=True)
+                return [b"", *topic_frame, (0).to_bytes(8, "big"), payload]
             if self.count == 2:
                 paused.set()
                 await resume.wait()
                 payload = msgpack.packb(
                     [2.0, [remove([10, 20]), remove([10, 20], group=1)], 0], use_bin_type=True
                 )
-                return [b"", cfg.topic.encode(), (1).to_bytes(8, "big"), payload]
-            return [b"", b"", END_SEQ, b""]
+                return [b"", *topic_frame, (1).to_bytes(8, "big"), payload]
+            return [b"", *([b""] if with_topic else []), END_SEQ, b""]
 
         def setsockopt(self, *args):
             pass
@@ -124,11 +127,15 @@ async def test_historical_replay_cannot_renew_a_recovering_view_before_end(cfg, 
     sub.sequence, sub.last_timestamp = -1, 0.0
     sub.context = NS(socket=lambda *args: Socket())
     task = asyncio.create_task(sub.replay())
-    await paused.wait()
-    assert not discovery.fresh(0)
-    assert RouterPolicy(cfg, discovery).lookup([1, 2, 3, 4, 5])[0] == [0, 0]
-    resume.set()
-    await task
+    try:
+        await asyncio.wait_for(paused.wait(), timeout=1)
+        assert discovery.ranks[0].published
+        assert discovery.counters["unsupported_medium"] == 1
+        assert not discovery.fresh(0)
+        assert RouterPolicy(cfg, discovery).lookup([1, 2, 3, 4, 5])[0] == [0, 0]
+    finally:
+        resume.set()
+        await task
     assert discovery.fresh(0) and not discovery.ranks[0].published
 
 

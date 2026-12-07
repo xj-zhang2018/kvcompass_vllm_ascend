@@ -72,3 +72,28 @@ def test_retarget_rejects_reusing_bound_state_or_identity(cfg, fault):
     with pytest.raises(ValueError):
         generator().retarget_base(source, workers=workers, served_model="model27b", namespace=namespace)
     assert source.to_dict() == original
+
+
+@pytest.mark.parametrize("flags", [(False, False), (False, True), (False, None), (0, 0)])
+def test_config_generation_preserves_explicit_pub_replay_mode(cfg, tmp_path, flags):
+    cfg.engine_state_enabled = True
+    lines = []
+    for rank, flag in enumerate(flags):
+        layout = dict(
+            rank=rank,
+            groups=[{"group_idx": 0, "kind": "full_attention", "block_size": 4}],
+            enable_prefix_caching=True,
+        )
+        if flag is not None:
+            layout["engine_state_enabled"] = flag
+        lines.append("KVCOMPASS_LAYOUT " + json.dumps(layout))
+
+    if flags[0] is False and flags[1] is False:
+        candidate = generator().generate_config(cfg, "\n".join(lines))
+        path = tmp_path / "pub.json"
+        path.write_text(json.dumps(candidate.to_dict()), encoding="utf-8")
+        assert candidate.engine_contract is None
+        assert Config.load(path).engine_state_enabled is False
+    else:
+        with pytest.raises(ValueError, match="must agree on engine_state_enabled"):
+            generator().generate_config(cfg, "\n".join(lines))

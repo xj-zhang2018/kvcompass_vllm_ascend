@@ -5,6 +5,7 @@ import asyncio
 import copy
 import functools
 import importlib.util
+import json
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 from test_discovery import metrics
 
+from kvcompass_ascend import vllm_plugin
 from kvcompass_ascend.inprocess import ShadowRuntime
 from kvcompass_ascend.vllm_plugin import audit_client, install, register
 
@@ -135,6 +137,25 @@ def test_plugin_default_off_and_unsupported_modes_do_not_import_vllm(monkeypatch
     register()
 
 
+def test_plugin_reports_discovery_mode_mismatch_before_starting_subscribers(cfg, tmp_path, monkeypatch):
+    config, status = tmp_path / "config.json", tmp_path / "status.json"
+    cfg.engine_state_enabled = True
+    config.write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+    monkeypatch.setenv("KVCOMPASS_INPROCESS_MODE", "active")
+    monkeypatch.setenv("KVCOMPASS_ENGINE_STATE_ENABLED", "0")
+    monkeypatch.setenv("KVCOMPASS_INPROCESS_CONFIG", str(config))
+    monkeypatch.setenv("KVCOMPASS_INPROCESS_STATUS", str(status))
+    monkeypatch.setitem(sys.modules, "vllm.v1.engine.core_client", SimpleNamespace(DPLBAsyncMPClient=object))
+    factories = []
+    monkeypatch.setattr(vllm_plugin, "install", lambda cls, factory, **kwargs: factories.append(factory))
+    register()
+    with pytest.raises(ValueError, match="must match engine_state_enabled"):
+        factories[0](None, {})
+    report = json.loads(status.read_text(encoding="utf-8"))
+    assert report["effective_active"] is False
+    assert report["readiness"]["disabled_reasons"] == ["runtime_initialization_failed"]
+
+
 def test_changed_native_method_is_rejected_before_patching(cfg, tmp_path):
     cls = source_type()
     original_select = cls.get_core_engine_for_request
@@ -226,6 +247,25 @@ async def test_output_and_abort_keep_native_ownership_and_drain_tracking(cfg, tm
     assert not state.policy.reservations
     assert client.shutdown(2) == 2 and client.shutdown_calls == 1
     assert state.status_path.is_file() and state.journal.is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local_tokens,expected_belief", [(0, 0.8), (2, 0.9), (None, 1.0)])
+async def test_belief_uses_local_cache_feedback(cfg, tmp_path, local_tokens, expected_belief):
+    client, state = setup_shadow(cfg, tmp_path)
+    state.policy.lookup = lambda tokens: ([4, 0], [1, 0])
+    assert client.get_core_engine_for_request(request()) == client.core_engines[0]
+    done = batch("r", 0)
+    external_tokens = None if local_tokens is None else 4 - local_tokens
+    stats = done.outputs[0].prefill_stats
+    stats.num_local_cached_tokens = local_tokens
+    stats.num_external_cached_tokens = external_tokens
+    await client.process_engine_outputs(client, done)
+    assert state.policy.belief == pytest.approx([expected_belief, 1.0])
+    finished = next(row for row in state.rows if row["type"] == "finish")
+    assert finished["actual_cached_tokens"] == 4
+    assert finished["actual_local_cached_tokens"] == local_tokens
+    assert finished["actual_external_cached_tokens"] == external_tokens
 
 
 @pytest.mark.asyncio

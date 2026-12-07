@@ -71,13 +71,23 @@ def generate_config(cfg, text):
     cfg.group_modes = modes
     cfg.cut_mode = "observed" if "checkpoint" in modes.values() else "fixed"
     cfg.affinity_enabled = True
-    if all(layout.get("engine_state_enabled") for layout in layouts.values()):
-        from kvcompass_ascend.engine_state import layout_contract
+    state_flags = [
+        layout["engine_state_enabled"] for layout in layouts.values() if "engine_state_enabled" in layout
+    ]
+    if state_flags:
+        if len(state_flags) != len(layouts) or any(
+            type(flag) is not bool or flag != state_flags[0] for flag in state_flags
+        ):
+            raise ValueError("DP layouts must agree on engine_state_enabled")
+        cfg.engine_state_enabled = state_flags[0]
+        cfg.engine_contract = None
+        if cfg.engine_state_enabled:
+            from kvcompass_ascend.engine_state import layout_contract
 
-        contracts = [layout_contract(layout) for layout in layouts.values()]
-        if any(contract != contracts[0] for contract in contracts):
-            raise ValueError("DP state contracts differ")
-        cfg.engine_contract = contracts[0]
+            contracts = [layout_contract(layout) for layout in layouts.values()]
+            if any(contract != contracts[0] for contract in contracts):
+                raise ValueError("DP state contracts differ")
+            cfg.engine_contract = contracts[0]
     cfg.validate()
     return cfg
 
