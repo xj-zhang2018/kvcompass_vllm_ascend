@@ -52,6 +52,7 @@ class Config:
     max_nodes_per_rank: int = 131072
     # Verified single-host state snapshots; legacy PUB remains an explicit compatibility mode.
     engine_state_enabled: bool = True
+    engine_state_offload: bool = False  # Connector deployments publish the local HBM directory only.
     engine_state_host: str = "127.0.0.1"
     engine_state_base_port: int = 7557
     engine_state_period_s: float = 0.1
@@ -114,7 +115,13 @@ class Config:
         from .load_model import validate_model
 
         positive_int(self.workers, "workers", maximum=16)
-        for name in ("affinity_enabled", "cpu_enabled", "migration_enabled", "engine_state_enabled"):
+        for name in (
+            "affinity_enabled",
+            "cpu_enabled",
+            "migration_enabled",
+            "engine_state_enabled",
+            "engine_state_offload",
+        ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
         if not isinstance(self.namespace, str) or not self.namespace.strip():
@@ -131,6 +138,17 @@ class Config:
             raise ValueError("native_filter_bits must be 0/8/12/16/24/32")
         if self.index_backend != "native" and self.native_filter_bits:
             raise ValueError("membership filter applies only to native")
+        if self.engine_state_offload and (
+            not self.engine_state_enabled
+            or self.hbm_load_mode != "off"
+            or self.hbm_load_model is not None
+            or self.cpu_enabled
+            or self.migration_enabled
+        ):
+            raise ValueError(
+                "offload EngineState requires engine_state_enabled and HBM progress, "
+                "CPU routing and migration off"
+            )
         if self.engine_contract is not None:
             from .engine_state import validate_contract
 
@@ -272,6 +290,7 @@ class Config:
             result.pop("affinity_native_gain_guard")
         defaults = dict(
             engine_state_enabled=True,
+            engine_state_offload=False,
             engine_state_host="127.0.0.1",
             engine_state_base_port=7557,
             engine_state_period_s=0.1,

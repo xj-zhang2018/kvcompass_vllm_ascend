@@ -54,6 +54,17 @@ def test_readiness_refuses_wrong_config_mode_stale_disabled_or_wrong_native(cfg,
     assert not assess(status, expected_config=native)["passed"]
 
 
+def test_offload_readiness_requires_matching_engine_state_scope(cfg, tmp_path):
+    client, state = active(cfg, tmp_path)
+    state.attach_client(client)
+    status = state.snapshot()
+    cfg.engine_state_enabled = cfg.engine_state_offload = True
+    status.update(config_sha256=cfg.fingerprint(), engine_state_enabled=True)
+    assert not assess(status, expected_config=cfg)["checks"]["offload_scope"]
+    status["engine_state_offload"] = True
+    assert assess(status, expected_config=cfg)["passed"]
+
+
 @pytest.mark.asyncio
 async def test_api_local_clear_restores_from_same_epoch_without_new_events(cfg, monkeypatch, tmp_path):
     from conftest import store

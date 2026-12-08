@@ -40,6 +40,157 @@ class AllBlocksCleared(msgspec.Struct, array_like=True, tag=True):
     pass
 
 
+def offload_scheduler(load_async=True):
+    connector_type = type(
+        "AscendStoreConnector",
+        (),
+        {"__module__": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"},
+    )
+    connector = connector_type()
+    connector.backend_name = "memcache"
+    connector.use_layerwise = False
+    connector.connector_scheduler = NS(load_async=load_async)
+    remote = NS(request_id="remote", status=NS(name="WAITING_FOR_REMOTE_KVS"))
+
+    class Pool:
+        enable_kv_cache_events = True
+
+        def __init__(self):
+            self.kv_event_queue = []
+
+        def reset_prefix_cache(self):
+            self.kv_event_queue.append(AllBlocksCleared())
+            return True
+
+    pool = Pool()
+    stores = [
+        BlockStored([1, 2], None, [1, 2, 3, 4], 2, None, "GPU", None, group_idx=0),
+        BlockStored([2], 1, [3, 4], 2, None, "GPU", None, group_idx=1),
+    ]
+    remote_store = BlockStored([3], None, [5, 6], 2, None, "cpu", None)
+
+    class Manager:
+        block_pool = pool
+        coordinator = NS(single_type_managers=[NS(block_pool=pool)])
+
+        def allocate_slots(
+            self, request, num_new_tokens, *, num_external_computed_tokens=0, delay_cache_blocks=False
+        ):
+            if num_external_computed_tokens and not delay_cache_blocks:
+                self.cache_blocks(request, num_external_computed_tokens)
+            return "allocated"
+
+        def cache_blocks(self, request, num_tokens):
+            pool.kv_event_queue.extend(stores)
+
+        def take_events(self):
+            events, pool.kv_event_queue = pool.kv_event_queue, []
+            return events
+
+    class Scheduler:
+        vllm_config = NS(kv_transfer_config=NS(kv_connector="AscendStoreConnector", kv_role="kv_both"))
+        kv_cache_manager = Manager()
+
+        def __init__(self):
+            self.connector = connector
+            self.finished_recving_kv_req_ids = set()
+            self.cancelled = False
+            self.local = pool
+            self.request = remote
+
+        def schedule(self, delay=True):
+            if remote.request_id in self.finished_recving_kv_req_ids and not self.cancelled:
+                self.kv_cache_manager.cache_blocks(remote, 4)
+                self.finished_recving_kv_req_ids.remove(remote.request_id)
+                return "promoted"
+            return self.kv_cache_manager.allocate_slots(
+                remote, 0, num_external_computed_tokens=4, delay_cache_blocks=delay
+            )
+
+        def update_from_output(self, scheduler_output, model_runner_output):
+            result = model_runner_output.kv_connector_output
+            if not self.cancelled and result and result.finished_recving:
+                self.finished_recving_kv_req_ids.update(result.finished_recving)
+            return self.kv_cache_manager.take_events() + [remote_store]
+
+    return Scheduler()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("load_async", [True, "false"])
+async def test_v023_offload_snapshot_waits_for_native_receive_and_restores_local_hbm(cfg, load_async):
+    cfg.engine_state_enabled, cfg.engine_state_offload = True, True
+    scheduler = offload_scheduler(load_async)
+    record = dict(layout(), vllm_abi="0.23.0", engine_state_offload=True)
+    registry = install_engine_state(scheduler, record, start_server=False)
+    discovery = Discovery(cfg, ExactIndex(cfg.workers), require_layout=True)
+    subscriber = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))
+
+    await subscriber.restore()
+    assert discovery.fresh(0) and cached(discovery) == [0, 0]
+    assert registry.progress["available"] is False
+    assert scheduler.schedule() == "allocated"
+    assert scheduler.update_from_output(None, NS(kv_connector_output=None))[0].medium == "cpu"
+    await subscriber.poll()
+    assert cached(discovery) == [0, 0]
+    assert not registry.nodes and registry.error is None
+
+    completed = NS(finished_recving={"remote"}, invalid_block_ids=set())
+    scheduler.update_from_output(None, NS(kv_connector_output=completed))
+    assert not registry.nodes
+    assert scheduler.schedule() == "promoted"
+    await subscriber.poll()
+    assert cached(discovery) == [4, 0]
+    await subscriber.restore()
+    assert discovery.fresh(0) and cached(discovery) == [4, 0]
+    assert len(registry.nodes) == 3
+
+    scheduler.local.kv_event_queue.append(BlockRemoved([2], "GPU", 1))
+    scheduler.update_from_output(None, NS(kv_connector_output=None))
+    await subscriber.poll()
+    assert cached(discovery) == [0, 0]
+
+
+def test_v023_cancelled_load_does_not_publish_hbm():
+    scheduler = offload_scheduler()
+    record = dict(layout(), vllm_abi="0.23.0", engine_state_offload=True)
+    registry = install_engine_state(scheduler, record, start_server=False)
+    assert scheduler.schedule() == "allocated"
+    scheduler.cancelled = True
+    completed = NS(finished_recving={"remote"}, invalid_block_ids=set())
+    scheduler.update_from_output(None, NS(kv_connector_output=completed))
+    assert not registry.nodes and registry.error is None
+
+
+@pytest.mark.parametrize("fault", ["allocation", "early_admission", "invalid_blocks"])
+def test_v023_offload_invalidates_authoritative_state_and_keeps_native_calls(fault):
+    scheduler = offload_scheduler()
+    record = dict(layout(), vllm_abi="0.23.0", engine_state_offload=True)
+    registry = install_engine_state(scheduler, record, start_server=False)
+    if fault == "allocation":
+        assert scheduler.schedule(delay=False) == "allocated"
+        reason = "bypassed deferred"
+    elif fault == "early_admission":
+        scheduler.kv_cache_manager.cache_blocks(scheduler.request, 4)
+        reason = "preceded receive"
+    else:
+        received = NS(finished_recving={"remote"}, invalid_block_ids={9})
+        assert scheduler.update_from_output(None, NS(kv_connector_output=received))[0].medium == "cpu"
+        reason = "reported invalid blocks"
+    assert reason in registry.error
+    assert registry.request({"op": "hello"})["coverage"] == "unavailable"
+
+
+def test_v023_offload_requires_opt_in_and_deferred_admission():
+    scheduler = offload_scheduler(load_async=False)
+    with pytest.raises(ValueError, match="standalone local HBM"):
+        install_engine_state(scheduler, layout(), start_server=False)
+    record = dict(layout(), vllm_abi="0.23.0", engine_state_offload=True)
+    with pytest.raises(ValueError, match="asynchronous KV loads"):
+        install_engine_state(scheduler, record, start_server=False)
+    assert not hasattr(scheduler, "_kvcompass_engine_registry")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hashes", [(1, 2), (b"root", b"child")])
 async def test_v023_engine_state_remains_available_after_first_cache_fill(cfg, hashes):

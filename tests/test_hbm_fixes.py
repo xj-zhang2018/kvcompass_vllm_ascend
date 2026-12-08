@@ -65,6 +65,7 @@ def test_original_configuration_canonical_fingerprint_is_preserved(cfg):
     original = asdict(cfg)
     for key in (
         "engine_state_enabled",
+        "engine_state_offload",
         "engine_state_host",
         "engine_state_base_port",
         "engine_state_period_s",

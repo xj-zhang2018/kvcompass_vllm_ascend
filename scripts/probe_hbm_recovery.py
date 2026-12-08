@@ -103,6 +103,7 @@ def run(args):
     after = result["records"][-1]
     case = dict(id=after["client_request_id"])
     dispatch, finish = correlated(rows, case), correlated(rows, case, "finish")
+    cache_count_field = "actual_local_cached_tokens" if cfg.engine_state_offload else "actual_cached_tokens"
     checks = dict(
         same_api_epoch=final["pid"] == status["pid"] and final["started_at"] == status["started_at"],
         same_engine_epochs=[r["engine_epoch"] for r in status["discovery"]["ranks"]]
@@ -120,12 +121,15 @@ def run(args):
         real_client_and_engine_cache=len(finish) == 1
         and not after["failed"]
         and (after["cached_tokens"] or 0) >= args.minimum_hit
-        and (finish[0].get("actual_cached_tokens") or 0) >= args.minimum_hit,
+        and (finish[0].get(cache_count_field) or 0) >= args.minimum_hit,
         deterministic_output=len({r["output_sha256"] for r in result["records"]}) == 1,
         clean=final["last_error"] is None
         and final["reservation_count"] == 0
         and final["counters"].get("journal_dropped", 0) == 0,
     )
+    result["engine_cached_token_field"] = cache_count_field
+    if len(finish) == 1:
+        result["engine_cached_tokens"] = finish[0].get(cache_count_field)
     return {
         **result,
         "passed": all(checks.values()),

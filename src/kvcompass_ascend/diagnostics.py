@@ -139,7 +139,14 @@ class InspectAsyncScheduler(AsyncScheduler):
         state_enabled = os.environ.get("KVCOMPASS_ENGINE_STATE_ENABLED", "1")
         if state_enabled not in ("0", "1"):
             raise ValueError("KVCOMPASS_ENGINE_STATE_ENABLED must be 0/1")
+        state_offload = os.environ.get("KVCOMPASS_ENGINE_STATE_OFFLOAD", "0")
+        if state_offload not in ("0", "1"):
+            raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD must be 0/1")
         record["engine_state_enabled"] = state_enabled == "1"
+        if state_offload == "1":
+            if not record["engine_state_enabled"]:
+                raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD requires KVCOMPASS_ENGINE_STATE_ENABLED=1")
+            record["engine_state_offload"] = True
         if state_enabled == "1":
             from .engine_observer import install_engine_state
 

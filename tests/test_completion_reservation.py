@@ -30,6 +30,7 @@ def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprin
     original.pop("affinity_native_pressure_guard")
     original.pop("affinity_native_gain_guard")
     for name in (
+        "engine_state_offload",
         "engine_state_host",
         "engine_state_base_port",
         "engine_state_period_s",

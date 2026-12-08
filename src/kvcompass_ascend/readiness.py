@@ -24,6 +24,9 @@ def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3,
         checks["active_enabled"] = status.get("effective_active") is True
     if expected_config and expected_config.engine_state_enabled:
         checks["authoritative_state"] = status.get("engine_state_enabled") is True
+        checks["offload_scope"] = (
+            status.get("engine_state_offload", False) is expected_config.engine_state_offload
+        )
     if expected_config and expected_config.index_backend == "native":
         checks["native_loaded"] = status.get("index_backend", "").startswith("native-ludo")
         checks["membership_filter_matches"] = bool(

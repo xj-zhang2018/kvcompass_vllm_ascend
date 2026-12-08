@@ -540,7 +540,11 @@ class InProcessRuntime:
                 actual_decision = replace(decision, rank=record["dispatch_rank"])
                 local_cached = record["actual_local_cached_tokens"]
                 # Only the standalone EngineState path can use an older total-only report.
-                if local_cached is None and self.cfg.engine_state_enabled:
+                if (
+                    local_cached is None
+                    and self.cfg.engine_state_enabled
+                    and not self.cfg.engine_state_offload
+                ):
                     local_cached = record["actual_cached_tokens"]
                 self.policy.finish(rid, actual_decision, local_cached)
             self.emit(
@@ -612,6 +616,7 @@ class InProcessRuntime:
             and not self.passthrough
             and self.cfg.affinity_enabled,
             "engine_state_enabled": self.cfg.engine_state_enabled,
+            "engine_state_offload": self.cfg.engine_state_offload,
             "engine_contract_sha256": __import__("hashlib")
             .sha256(json.dumps(self.cfg.engine_contract, sort_keys=True).encode())
             .hexdigest()

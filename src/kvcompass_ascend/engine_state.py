@@ -30,6 +30,9 @@ def validate_replacement(replacement):
 
 
 def layout_contract(layout):
+    offload = layout.get("engine_state_offload", False)
+    if type(offload) is not bool:
+        raise ValueError("engine_state_offload layout flag must be boolean")
     groups = []
     seen = set()
     for group in layout["groups"]:
@@ -104,6 +107,7 @@ def layout_contract(layout):
         workers=layout.get("global_dp_size"),
         tensor_parallel_size=layout.get("tp_size"),
         **({"vllm_abi": layout["vllm_abi"]} if layout.get("vllm_abi") else {}),
+        **({"engine_state_offload": True} if offload else {}),
     )
 
 
@@ -116,6 +120,8 @@ def validate_contract(contract, cfg):
         raise ValueError("engine-layout-v1 omits actual replacement settings; regenerate from rank layouts")
     if not isinstance(contract, dict) or contract.get("schema") != LAYOUT_SCHEMA:
         raise ValueError("invalid engine layout contract")
+    if contract.get("engine_state_offload", False) is not cfg.engine_state_offload:
+        raise ValueError("engine_state_offload contract differs from configuration")
     validate_replacement(contract.get("replacement"))
     modes = {}
     for group in contract.get("groups", []):

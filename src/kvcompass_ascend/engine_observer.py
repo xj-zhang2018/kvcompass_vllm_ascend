@@ -5,8 +5,68 @@ import os
 import time
 from collections import OrderedDict
 from functools import wraps
+from inspect import signature
 
 from .engine_state import EngineRegistry, EngineStateServer
+
+
+def validate_offload_connector(scheduler, layout):
+    config = scheduler.vllm_config.kv_transfer_config
+    connector = getattr(scheduler, "connector", None)
+    pool_scheduler = getattr(connector, "connector_scheduler", None)
+    if (
+        layout.get("vllm_abi") != "0.23.0"
+        or config is None
+        or config.kv_connector != "AscendStoreConnector"
+        or config.kv_role != "kv_both"
+        or type(connector).__module__
+        != "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
+        or type(connector).__name__ != "AscendStoreConnector"
+        or getattr(connector, "backend_name", None) != "memcache"
+        or getattr(connector, "use_layerwise", None) is not False
+        or pool_scheduler is None
+    ):
+        raise ValueError("offload EngineState requires vLLM 0.23 AscendStoreConnector kv_both with MemCache")
+    # The v0.23 connector checks Python truthiness. Legacy launchers passed strings.
+    load_async = getattr(pool_scheduler, "load_async", None)
+    if load_async is not True and load_async not in ("true", "false"):
+        raise ValueError("offload EngineState requires non-layerwise asynchronous KV loads (load_async=true)")
+
+
+def observe_offload_admission(scheduler, registry):
+    """Check actual scheduler calls before trusting local admission events."""
+    manager = scheduler.kv_cache_manager
+    allocate, cache = manager.allocate_slots, manager.cache_blocks
+    allocation_signature = signature(allocate)
+    if not {"num_external_computed_tokens", "delay_cache_blocks"} <= allocation_signature.parameters.keys():
+        raise ValueError("unsupported vLLM 0.23 external KV allocation signature")
+
+    @wraps(allocate)
+    def allocate_slots(request, num_new_tokens, *args, **kwargs):
+        fields = (
+            allocation_signature.bind_partial(request, num_new_tokens, *args, **kwargs).arguments
+            if args
+            else kwargs
+        )
+        if (
+            registry.error is None
+            and fields.get("num_external_computed_tokens", 0)
+            and fields.get("delay_cache_blocks") is not True
+        ):
+            registry.fail(ValueError("external KV allocation bypassed deferred cache admission"))
+        return allocate(request, num_new_tokens, *args, **kwargs)
+
+    @wraps(cache)
+    def cache_blocks(request, *args, **kwargs):
+        if (
+            registry.error is None
+            and getattr(request.status, "name", None) == "WAITING_FOR_REMOTE_KVS"
+            and request.request_id not in scheduler.finished_recving_kv_req_ids
+        ):
+            registry.fail(ValueError("external KV cache admission preceded receive completion"))
+        return cache(request, *args, **kwargs)
+
+    manager.allocate_slots, manager.cache_blocks = allocate_slots, cache_blocks
 
 
 def request_progress(scheduler, retired):
@@ -63,7 +123,10 @@ def install_engine_state(
 ):
     if getattr(scheduler, "_kvcompass_engine_registry", None) is not None:
         return scheduler._kvcompass_engine_registry
-    if scheduler.vllm_config.kv_transfer_config is not None:
+    offload = layout.get("engine_state_offload", False)
+    if offload:
+        validate_offload_connector(scheduler, layout)
+    elif scheduler.vllm_config.kv_transfer_config is not None:
         raise ValueError("engine state supports standalone local HBM only")
     if converter is None:
         from msgspec.structs import asdict
@@ -76,6 +139,9 @@ def install_engine_state(
     pools.update(m.block_pool for m in scheduler.kv_cache_manager.coordinator.single_type_managers)
     if any(not pool.enable_kv_cache_events for pool in pools):
         raise ValueError("authoritative engine state requires native KV cache events on every pool")
+    if offload:
+        observe_offload_admission(scheduler, registry)
+        registry.progress = {"available": False, "reason": "offload EngineState covers local HBM residency"}
     cursors, retired = {}, {}
 
     def observe_pending():
@@ -96,6 +162,8 @@ def install_engine_state(
 
     def sample():
         observe_pending()
+        if offload:
+            return
         try:
             progress = request_progress(scheduler, retired)
         except Exception as exc:
@@ -120,6 +188,11 @@ def install_engine_state(
 
     @wraps(update)
     def updated(*args, **kwargs):
+        if offload and registry.error is None:
+            model_output = args[1] if len(args) > 1 else kwargs.get("model_runner_output")
+            connector_output = getattr(model_output, "kv_connector_output", None)
+            if getattr(connector_output, "invalid_block_ids", None):
+                registry.fail(ValueError("connector reported invalid blocks during KV receive"))
         result = update(*args, **kwargs)
         sample()
         return result
