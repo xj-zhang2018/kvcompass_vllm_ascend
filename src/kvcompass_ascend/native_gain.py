@@ -15,6 +15,14 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
     for key in ("matches", "effective_belief", "queue_ms", "tiers"):
         if len(decision[key]) != cfg.workers:
             raise ValueError("decision shape differs from workers")
+    reloads = decision.get("reload_ms")
+    if reloads is not None and (
+        len(reloads) != cfg.workers
+        or any(type(ms) not in (int, float) or not math.isfinite(ms) or ms < 0 for ms in reloads)
+    ):
+        raise ValueError("invalid reload estimate")
+    if cfg.ssd_enabled and reloads is None:
+        raise ValueError("tier-aware decisions require mixed-tier reload estimates")
     effective, residual, estimates = [], [], []
     for rank in range(cfg.workers):
         match, belief, queue = (decision[k][rank] for k in ("matches", "effective_belief", "queue_ms"))
@@ -29,7 +37,11 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
             raise ValueError("invalid reuse or queue estimate")
         reused = match * belief
         prefill = cfg.beta_ms_per_token[rank] * (prompt_tokens - reused)
-        reload_ms = cfg.gamma_ms_per_token * reused if decision["tiers"][rank] == DRAM else 0.0
+        if reloads is not None:
+            reload_ms = reloads[rank]
+        else:
+            # Journals from before tier-aware routing used one medium per prefix.
+            reload_ms = cfg.gamma_ms_per_token * reused if decision["tiers"][rank] == DRAM else 0.0
         effective.append(reused)
         residual.append(prefill)
         estimates.append(cfg.network_ms[rank] + queue + service_ms(cfg, rank) + prefill + reload_ms)
@@ -37,9 +49,17 @@ def native_gain_evidence(cfg, decision, native_view, prompt_tokens):
         raise ValueError("unpriced latency estimate is not finite")
     gain_tokens = effective[candidate] - effective[native]
     net_ms = estimates[native] - estimates[candidate]
+    if cfg.ssd_enabled:
+        advantage = (
+            cfg.beta_ms_per_token[candidate] * effective[candidate]
+            - reloads[candidate]
+            - (cfg.beta_ms_per_token[native] * effective[native] - reloads[native])
+        )
+    else:
+        advantage = gain_tokens
     if candidate == native:
         gate = "native_already_best"
-    elif gain_tokens <= 0:
+    elif advantage <= 0:
         gate = "no_native_cache_advantage"
     elif net_ms <= 0:
         gate = "no_native_latency_advantage"

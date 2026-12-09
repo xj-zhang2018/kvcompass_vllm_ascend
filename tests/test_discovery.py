@@ -209,3 +209,135 @@ def test_stale_metrics_fallback_and_fair_ties(discovery, cfg):
     assert all(c.reason == "stale_metrics_fallback" for c in choices)
     with pytest.raises((ValueError, KeyError)):
         parse_load_metrics("vllm:num_requests_running 0", 2)
+
+
+def test_tiered_directory_requires_independent_connector_chain(discovery, cfg):
+    cfg.cpu_enabled = cfg.ssd_enabled = True
+    # A local HBM root followed by an SSD suffix cannot satisfy AscendStore.lookup().
+    discovery.apply(0, store(hashes=(10,), tokens=(1, 2)))
+    discovery.apply(0, store(hashes=(20,), tokens=(3, 4), parent=10, medium="SSD"))
+    discovery.apply(0, store(group=1))
+    assert cached(discovery, cfg) == 0
+    discovery.apply(0, store(hashes=(10,), tokens=(1, 2), medium="CPU"))
+    # The checkpoint group is still only on the NPU.
+    assert cached(discovery, cfg) == 0
+    discovery.apply(0, store(hashes=(20,), tokens=(3, 4), parent=10, group=1, medium="CPU"))
+    key = prefix_keys([1, 2, 3, 4], [4], cfg.namespace)[4]
+    assert cached(discovery, cfg) == 3
+    assert discovery.tier_tokens(0, key, 2) == (2, 0, 2)
+    discovery.apply(0, remove([10], medium="CPU"))
+    assert discovery.tier_tokens(0, key) is None
+
+
+def test_tiered_directory_multicopy_and_hbm_islands(discovery, cfg):
+    cfg.cpu_enabled = cfg.ssd_enabled = True
+    cfg.group_modes = {0: "full"}
+    cfg.cuts = [2, 4, 6]
+    tokens = [1, 2, 3, 4, 5, 6]
+    key = prefix_keys(tokens, [6], cfg.namespace)[6]
+    for medium in ("GPU", "CPU", "SSD"):
+        discovery.apply(0, store(hashes=(10, 20, 30), tokens=tokens, medium=medium))
+    assert discovery.tier_tokens(0, key) == (6, 0, 0)
+    discovery.apply(0, remove([20], medium="GPU"))
+    discovery.apply(0, remove([20], medium="CPU"))
+    # Local lookup stops at 2. The HBM island at token 6 still reloads from CPU.
+    assert discovery.tier_tokens(0, key, 2) == (2, 2, 2)
+    assert discovery.explain_rank(0)["groups"][0]["block_tier_claims"] == {"HBM": 2, "DRAM": 2, "SSD": 3}
+    discovery.apply(0, remove([20], medium="SSD"))
+    assert discovery.tier_tokens(0, key) is None
+    discovery.clear_rank(0)
+    assert cached(discovery, cfg, tokens) == 0
+
+
+def test_tiered_directory_hybrid_overlapping_ssd_ranges(discovery, cfg):
+    cfg.cpu_enabled = cfg.ssd_enabled = True
+    cfg.group_modes = {0: "full", 1: "full", 2: "checkpoint"}
+    cfg.cuts = [8]
+    tokens = list(range(8))
+    key = prefix_keys(tokens, [8], cfg.namespace)[8]
+    discovery.apply(0, store(hashes=(10, 20, 30, 40), tokens=tokens, medium="CPU"))
+    discovery.apply(0, store(hashes=(12, 42), tokens=tokens, size=4, group=1, medium="CPU"))
+    discovery.apply(0, store(hashes=(40,), tokens=tokens[6:], parent=30, group=2, medium="SSD"))
+    # Distinct extents on SSD: group 0 [2,4), group 1 [0,4), GDN [6,8).
+    discovery.apply(0, store(hashes=(20,), tokens=tokens[2:4], parent=10, medium="SSD"))
+    discovery.apply(0, remove([20], medium="CPU"))
+    discovery.apply(0, store(hashes=(12,), tokens=tokens[:4], size=4, group=1, medium="SSD"))
+    discovery.apply(0, remove([12], group=1, medium="CPU"))
+    assert discovery.tier_tokens(0, key) == (0, 2, 6)
+    # Add a faster copy while another group still determines the bottleneck tier.
+    discovery.apply(0, store(hashes=(12,), tokens=tokens[:4], size=4, group=1, medium="CPU"))
+    assert discovery.tier_tokens(0, key) == (0, 4, 4)
+
+
+def test_ssd_tags_are_opt_in_and_unknown_storage_is_ignored(discovery, cfg):
+    for group in cfg.group_modes:
+        discovery.apply(0, store(group=group, medium="SSD"))
+    assert cached(discovery, cfg) == 0
+    assert discovery.counters["unsupported_medium"] == 2
+    cfg.cpu_enabled = cfg.ssd_enabled = True
+    for group in cfg.group_modes:
+        discovery.apply(0, store(group=group, medium="STORAGE"))
+    assert cached(discovery, cfg) == 0
+
+
+def test_tiered_random_changes_match_independent_connector_and_local_oracle(discovery, cfg):
+    cfg.cpu_enabled = cfg.ssd_enabled = True
+    cfg.cuts = [2, 4, 6]
+    media = ("GPU", "CPU", "SSD")
+    tokens = list(range(6))
+    keys = prefix_keys(tokens, cfg.cuts, cfg.namespace)
+    present = {(group, i): set() for group in cfg.group_modes for i in range(3)}
+    rng = random.Random(2644)
+    for _ in range(450):
+        group, i, medium = rng.randrange(2), rng.randrange(3), rng.choice(media)
+        if rng.randrange(2):
+            present[group, i].add(medium)
+            event = store(
+                group=group, hashes=(i + 1,), parent=i or None,
+                tokens=tokens[2 * i : 2 * i + 2], medium=medium,
+            )
+        else:
+            present[group, i].discard(medium)
+            event = remove([i + 1], group=group, medium=medium)
+        discovery.apply(0, event)
+        local = 0
+        for end in range(1, 4):
+            cut = 2 * end
+            required = [(0, j) for j in range(end)] + [(1, end - 1)]
+            if all("GPU" in present[k] for k in required):
+                expected = (cut, 0, 0)
+                local = cut
+            elif all(present[k] & {"CPU", "SSD"} for k in required):
+                # Only full group 0 spans all tokens; group 1 contributes the end state.
+                ssd = sum(
+                    2 for j in range(local // 2, end)
+                    if "CPU" not in present[0, j] or (j == end - 1 and "CPU" not in present[1, j])
+                )
+                expected = (local, cut - local - ssd, ssd)
+            else:
+                expected = None
+            assert discovery.tier_tokens(0, keys[cut], local) == expected
+
+
+def test_connector_cuts_align_to_transfer_granularity_but_hbm_keeps_local_cuts(discovery, cfg):
+    cfg.cpu_enabled = cfg.ssd_enabled = True
+    cfg.group_modes = {0: "full"}
+    discovery.require_layout = True
+    state = discovery.ranks[0]
+    state.layout_verified = True
+    state.contract = {"cache_transfer_granularity": 4}
+    discovery.apply(0, store(medium="SSD"))
+    assert cached(discovery, cfg, (1, 2)) == 0
+    assert cached(discovery, cfg) == 3
+    discovery.apply(0, store(hashes=(10,), tokens=(1, 2)))
+    assert cached(discovery, cfg, (1, 2)) == 1
+    key = prefix_keys([1, 2, 3, 4], [4], cfg.namespace)[4]
+    assert discovery.tier_tokens(0, key, 2) == (2, 0, 2)
+
+
+def test_ssd_checkpoint_does_not_need_its_own_parent_descriptor(discovery, cfg):
+    cfg.cpu_enabled = cfg.ssd_enabled = True
+    discovery.apply(0, store(hashes=(20,), tokens=(1, 2, 3, 4), medium="CPU", size=4))
+    discovery.apply(0, store(hashes=(20,), parent=10, tokens=(3, 4), medium="SSD", group=1))
+    key = prefix_keys([1, 2, 3, 4], [4], cfg.namespace)[4]
+    assert discovery.tier_tokens(0, key) == (0, 2, 2)

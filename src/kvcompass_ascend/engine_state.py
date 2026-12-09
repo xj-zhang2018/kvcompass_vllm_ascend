@@ -33,6 +33,12 @@ def layout_contract(layout):
     offload = layout.get("engine_state_offload", False)
     if type(offload) is not bool:
         raise ValueError("engine_state_offload layout flag must be boolean")
+    tiers = layout.get("ssd_enabled", False)
+    if type(tiers) is not bool or (tiers and not offload):
+        raise ValueError("storage tier evidence requires offload EngineState")
+    granularity = layout.get("cache_transfer_granularity")
+    if tiers and (type(granularity) is not int or granularity <= 0):
+        raise ValueError("tier observer requires native cache transfer granularity")
     groups = []
     seen = set()
     for group in layout["groups"]:
@@ -64,6 +70,11 @@ def layout_contract(layout):
                 )
             }
         )
+    if tiers:
+        eagle_ids = layout.get("eagle_full_group_ids")
+        full_ids = {g["group_idx"] for g in groups if g["kind"] == "full_attention"}
+        if not isinstance(eagle_ids, list) or any(type(i) is not int or i not in full_ids for i in eagle_ids):
+            raise ValueError("tier observer requires verified EAGLE full attention groups")
     if not groups or not layout.get("enable_prefix_caching"):
         raise ValueError("engine state requires prefix caching and known groups")
     geometry = layout["cache_geometry"]
@@ -108,6 +119,15 @@ def layout_contract(layout):
         tensor_parallel_size=layout.get("tp_size"),
         **({"vllm_abi": layout["vllm_abi"]} if layout.get("vllm_abi") else {}),
         **({"engine_state_offload": True} if offload else {}),
+        **(
+            dict(
+                ssd_enabled=True,
+                cache_transfer_granularity=granularity,
+                eagle_full_group_ids=sorted(set(eagle_ids)),
+            )
+            if tiers
+            else {}
+        ),
     )
 
 
@@ -122,6 +142,12 @@ def validate_contract(contract, cfg):
         raise ValueError("invalid engine layout contract")
     if contract.get("engine_state_offload", False) is not cfg.engine_state_offload:
         raise ValueError("engine_state_offload contract differs from configuration")
+    if contract.get("ssd_enabled", False) is not cfg.ssd_enabled:
+        raise ValueError("storage tier observer differs from configuration")
+    if cfg.ssd_enabled:
+        granularity = contract.get("cache_transfer_granularity")
+        if type(granularity) is not int or granularity <= 0:
+            raise ValueError("tier observer contract lacks native transfer granularity")
     validate_replacement(contract.get("replacement"))
     modes = {}
     for group in contract.get("groups", []):
@@ -133,6 +159,12 @@ def validate_contract(contract, cfg):
         if type(group.get("block_size")) is not int or group["block_size"] <= 0:
             raise ValueError("invalid actual group block size")
         modes[index] = "full" if group["kind"] == "full_attention" else "checkpoint"
+    if cfg.ssd_enabled:
+        eagle_ids = contract.get("eagle_full_group_ids")
+        if not isinstance(eagle_ids, list) or any(
+            type(i) is not int or modes.get(i) != "full" for i in eagle_ids
+        ):
+            raise ValueError("invalid EAGLE groups in tier observer contract")
     if modes != cfg.group_modes:
         raise ValueError("actual required cache groups differ from configuration")
     if not contract.get("enable_prefix_caching"):
@@ -171,6 +203,8 @@ class EngineRegistry:
         self.nodes, self.log, self.leases = {}, deque(), OrderedDict()
         self.revision, self.log_size = 0, 0
         self.error = None
+        self.tier_observer = None
+        self.clear_generation = 0
         self.removals_since_compact = 0
         self.token_ids, self.max_token_ids = 0, max_token_ids
         self.progress = {"available": False, "reason": "not yet sampled"}
@@ -183,19 +217,19 @@ class EngineRegistry:
     def _apply(self, event):
         kind = event.get("type")
         if kind == "AllBlocksCleared":
+            self.clear_generation += 1
             self.nodes.clear()
             self.token_ids = 0
             return
         group, medium = event.get("group_idx"), event.get("medium")
         if group not in {g["group_idx"] for g in self.contract["groups"]}:
             raise ValueError("event cache group outside actual layout")
-        if medium != "GPU" or event.get("locality") == "REMOTE" or event.get("ownership"):
-            return
         if kind == "BlockRemoved":
             for raw in event["block_hashes"]:
                 key = (group, hash_id(raw))
                 if key in self.nodes:
-                    self.nodes[key] = {**self.nodes[key], "media": []}
+                    node = self.nodes[key]
+                    self.nodes[key] = {**node, "media": [m for m in node["media"] if m != medium]}
             return
         if kind != "BlockStored":
             raise ValueError("unsupported engine cache event")
@@ -219,13 +253,14 @@ class EngineRegistry:
                 hash=raw,
                 parent=parent,
                 tokens=tuple(tokens[index * block : (index + 1) * block]),
-                media=["GPU"],
+                media=[medium],
             )
             old = self.nodes.get(key)
             if old and any(old[k] != node[k] for k in ("parent", "tokens")):
                 raise ValueError("ambiguous engine descriptor")
             if old:
                 node["tokens"] = old["tokens"]
+                node["media"] = sorted(set(old["media"]) | {medium})
             else:
                 self.token_ids += len(node["tokens"])
             self.nodes[key] = node
@@ -248,6 +283,29 @@ class EngineRegistry:
         self.token_ids = sum(len(node["tokens"]) for node in self.nodes.values())
 
     def ingest(self, events):
+        # Native queues can include connector notifications unrelated to local admission.
+        # Filter before journaling as snapshots and incremental clients must agree.
+        self._ingest(
+            [
+                event
+                for event in events
+                if (event["type"] == "AllBlocksCleared" or event.get("medium") == "GPU")
+                and event.get("locality") != "REMOTE"
+                and not event.get("ownership")
+            ]
+        )
+
+    def ingest_tiers(self, events):
+        """Only the verified MemCache reader publishes external tier observations."""
+        if not self.contract.get("ssd_enabled") or any(
+            event.get("medium") not in ("CPU", "SSD")
+            or event.get("type") not in ("BlockStored", "BlockRemoved")
+            for event in events
+        ):
+            raise ValueError("unexpected external tier observation")
+        self._ingest(events)
+
+    def _ingest(self, events):
         if not events:
             return
         with self.lock:
@@ -329,9 +387,33 @@ class EngineRegistry:
                     snapshot_leases=len(self.leases),
                 ),
             )
+            if self.contract.get("ssd_enabled") and (
+                self.tier_observer is None or not self.tier_observer.fresh()
+            ):
+                return {**result, "coverage": "unavailable", "error": self.error or "tier_evidence_stale"}
+            if self.contract.get("ssd_enabled"):
+                # EngineCore and the API share the same host monotonic clock.
+                result["tier_valid_until"] = self.tier_observer.deadline
+                result["registry"].update(
+                    tier_observation_limit=self.tier_observer.limit,
+                    tier_blocks_queried=len(self.tier_observer.shards),
+                    tier_blocks_readable=len(self.tier_observer.published),
+                )
             if body.get("epoch") not in (None, self.epoch):
                 return {**result, "error": "epoch_changed"}
             kind = body.get("op")
+            if kind == "placement" and self.contract.get("ssd_enabled"):
+                group, raw = body.get("group"), body.get("hash")
+                if type(group) is not int or not isinstance(raw, bytes) or not raw:
+                    return {**result, "error": "expected_group_and_binary_block_hash"}
+                name = hash_id(raw)
+                node = self.nodes.get((group, name))
+                return {
+                    **result,
+                    "observed": node is not None,
+                    "local_hbm": node is not None and "GPU" in node["media"],
+                    "external_shard_media": self.tier_observer.placements(group, name),
+                }
             if kind == "hello":
                 return {
                     **result,

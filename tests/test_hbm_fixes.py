@@ -65,6 +65,8 @@ def test_original_configuration_canonical_fingerprint_is_preserved(cfg):
     original = asdict(cfg)
     for key in (
         "engine_state_enabled",
+        "ssd_enabled",
+        "ssd_gamma_ms_per_token",
         "engine_state_offload",
         "engine_state_host",
         "engine_state_base_port",
@@ -80,6 +82,8 @@ def test_original_configuration_canonical_fingerprint_is_preserved(cfg):
     ):
         original.pop(key)
     assert cfg.to_dict() == original
+    # Frozen using the same control on the pre-tier branch (7c49a0d).
+    assert cfg.fingerprint() == "9814c7438d3399748c1f6da8ce02acaa41a95ae093700ac61b097b2187b7af33"
     assert cfg.fingerprint() == hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
 
 

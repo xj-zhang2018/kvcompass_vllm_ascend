@@ -147,6 +147,20 @@ class InspectAsyncScheduler(AsyncScheduler):
             if not record["engine_state_enabled"]:
                 raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD requires KVCOMPASS_ENGINE_STATE_ENABLED=1")
             record["engine_state_offload"] = True
+        tier_flag = os.environ.get("KVCOMPASS_SSD_ENABLED", "0")
+        if tier_flag not in ("0", "1") or (tier_flag == "1" and state_offload != "1"):
+            raise ValueError("KVCOMPASS_SSD_ENABLED requires 0/1 and offload EngineState when enabled")
+        if tier_flag == "1":
+            record["ssd_enabled"] = True
+            # v0.23 propagates the effective EAGLE/MTP bit to every manager in a merged group.
+            managers = self.kv_cache_manager.coordinator.single_type_managers
+            record["eagle_full_group_ids"] = [
+                g["group_idx"]
+                for g in groups
+                if g["kind"] == "full_attention" and managers[g["group_idx"]].use_eagle
+            ]
+            pool_scheduler = getattr(getattr(self, "connector", None), "connector_scheduler", None)
+            record["cache_transfer_granularity"] = getattr(pool_scheduler, "cache_transfer_granularity", None)
         if state_enabled == "1":
             from .engine_observer import install_engine_state
 

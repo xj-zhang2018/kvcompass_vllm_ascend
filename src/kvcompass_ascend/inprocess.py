@@ -24,7 +24,7 @@ from .active import (
     validate_options,
 )
 from .events import Discovery, EventSubscriber
-from .index import make_index
+from .index import DRAM, SSD, make_index
 from .native_build import save_progress
 from .policy import RouterPolicy
 from .prefix_learning import PrefixLearning
@@ -75,8 +75,10 @@ class InProcessRuntime:
         prefix_learning_alignment=0,
     ):
         cfg.validate()
-        if cfg.cpu_enabled or cfg.migration_enabled:
-            raise ValueError("in-process requires cpu_enabled=false and migration_enabled=false")
+        if (cfg.cpu_enabled and not cfg.ssd_enabled) or cfg.migration_enabled:
+            raise ValueError(
+                "in-process requires cpu_enabled=false outside verified store tiers; migration must be off"
+            )
         if cfg.policy == "internal":
             raise ValueError("use off/shadow for the native baseline; active requires a selection policy")
         if mode not in ("shadow", "active"):
@@ -539,6 +541,9 @@ class InProcessRuntime:
             ):
                 actual_decision = replace(decision, rank=record["dispatch_rank"])
                 local_cached = record["actual_local_cached_tokens"]
+                # A confirmed external prediction covers both the local prefix and the pool load.
+                if self.cfg.ssd_enabled and actual_decision.tiers[rank] in (DRAM, SSD):
+                    local_cached = record["actual_cached_tokens"]
                 # Only the standalone EngineState path can use an older total-only report.
                 if (
                     local_cached is None
@@ -617,6 +622,7 @@ class InProcessRuntime:
             and self.cfg.affinity_enabled,
             "engine_state_enabled": self.cfg.engine_state_enabled,
             "engine_state_offload": self.cfg.engine_state_offload,
+            "ssd_enabled": self.cfg.ssd_enabled,
             "engine_contract_sha256": __import__("hashlib")
             .sha256(json.dumps(self.cfg.engine_contract, sort_keys=True).encode())
             .hexdigest()

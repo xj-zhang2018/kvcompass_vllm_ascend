@@ -11,7 +11,7 @@ from pathlib import Path
 from .membership import MembershipFilter
 from .native_build import binding_portability, bundled_root
 
-NONE, HBM, DRAM = 0, 1, 2
+NONE, HBM, DRAM, SSD = 0, 1, 2, 3
 KEY_MASK = (1 << 63) - 1
 
 
@@ -65,7 +65,7 @@ class ExactIndex:
         self.values: dict[int, int] = {}
 
     def set(self, key: int, rank: int, tier: int) -> None:
-        if not 0 <= rank < self.workers or tier not in (NONE, HBM, DRAM):
+        if not 0 <= rank < self.workers or tier not in (NONE, HBM, DRAM, SSD):
             raise ValueError("invalid slot")
         value = (self.values.get(key, 0) & ~(3 << (2 * rank))) | (tier << (2 * rank))
         if value:

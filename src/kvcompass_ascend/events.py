@@ -17,7 +17,7 @@ import zmq
 import zmq.asyncio
 from zmq.utils.monitor import recv_monitor_message
 
-from .index import DRAM, HBM, NONE, digest_key, new_digest, token_bytes
+from .index import DRAM, HBM, NONE, SSD, digest_key, new_digest, token_bytes
 
 LOG = logging.getLogger(__name__)
 END_SEQ = b"\xff" * 8
@@ -39,6 +39,8 @@ class Node:
     tokens: tuple[int, ...]
     media: set[str] = field(default_factory=set)
     effective_tier: int = NONE
+    external_tier: int = NONE  # Slowest tier on an independently reusable external prefix.
+    external_run_parent: str | None = None  # Node just before the last run on the same external tier.
 
 
 class RankEvidence:
@@ -50,6 +52,7 @@ class RankEvidence:
         self.evidence: dict[tuple[int, int], dict[str, int]] = defaultdict(dict)
         self.published: dict[int, int] = {}
         self.key_depths: dict[int, int] = {}
+        self.tier_valid_until = 0.0
         self.last_sync = 0.0
         self.reset_at = time.monotonic()
         self.unknown_groups: set[int] = set()
@@ -119,6 +122,10 @@ class Discovery:
             not state.recovering
             and not state.unknown_groups
             and (not self.require_layout or (state.layout_verified and state.coverage == "complete"))
+            and (
+                not (self.cfg.ssd_enabled and self.require_layout)
+                or time.monotonic() < state.tier_valid_until
+            )
             and time.monotonic() - state.last_sync <= self.cfg.event_ttl_s
         )
 
@@ -146,7 +153,8 @@ class Discovery:
         # need not follow the local HBM schema.
         medium = event.get("medium")
         if (
-            medium not in ("GPU", "CPU")
+            medium not in ("GPU", "CPU", "SSD")
+            or (medium == "SSD" and not self.cfg.ssd_enabled)
             or event.get("locality") == "REMOTE"
             or event.get("ownership")
             or (medium == "CPU" and not self.cfg.cpu_enabled)
@@ -278,27 +286,55 @@ class Discovery:
                 state.unresolved_after_compaction.discard(name)
                 content_added = True
             digest, depth = state.content[name]
-            tier = HBM if "GPU" in node.media else DRAM if "CPU" in node.media else NONE
+            external = DRAM if "CPU" in node.media else SSD if "SSD" in node.media else NONE
+            tier = HBM if "GPU" in node.media else external
+            run_parent = node.parent
             if tier and self.cfg.group_modes[group] == "full" and node.parent is not None:
                 ancestor = state.nodes.get((group, node.parent))
-                if ancestor is None or not ancestor.effective_tier:
+                if self.cfg.ssd_enabled:
+                    # AscendStore first looks up a prefix from the root in its own store.
+                    # A local HBM copy does not fill a missing external ancestor.
+                    if not ancestor or not ancestor.external_tier:
+                        external = NONE
+                    elif external:
+                        if ("CPU" in node.media) == ("CPU" in ancestor.media):
+                            run_parent = ancestor.external_run_parent
+                        external = max(external, ancestor.external_tier)
+                    if not ancestor or ancestor.effective_tier != HBM or tier != HBM:
+                        tier = external
+                elif ancestor is None or not ancestor.effective_tier:
                     tier = NONE
                 else:
                     tier = max(tier, ancestor.effective_tier)
-            changed = node.effective_tier != tier
+            changed = node.effective_tier != tier or (
+                self.cfg.ssd_enabled
+                and (node.external_tier != external or node.external_run_parent != run_parent)
+            )
             if changed:
                 node.effective_tier = tier
-                if self.cfg.cut_mode == "observed" or depth in self.cfg.cuts:
+                node.external_tier = external
+                node.external_run_parent = run_parent
+                published_cut = self.cfg.cut_mode == "observed" or depth in self.cfg.cuts
+                # Fixed-cut tables still need evidence for the one block just
+                # beyond a published MTP endpoint, independently of checkpoints.
+                lookahead_cut = (
+                    not published_cut and self.cfg.ssd_enabled
+                    and group in getattr(state, "contract", {}).get("eagle_full_group_ids", ())
+                    and depth - len(node.tokens) in self.cfg.cuts
+                )
+                if published_cut or lookahead_cut:
                     key = digest_key(digest)
                     if tier:
-                        state.key_depths[key] = depth
+                        if published_cut:
+                            state.key_depths[key] = depth
                         state.evidence[(group, key)][name] = tier
                     else:
                         evidence = state.evidence[(group, key)]
                         evidence.pop(name, None)
                         if not evidence:
                             del state.evidence[(group, key)]
-                    self._publish(rank, key)
+                    if published_cut:
+                        self._publish(rank, key)
             if changed or content_added:
                 pending.extend(state.children.get(name, ()))
                 # Another cache group can already hold the same endpoint.
@@ -318,6 +354,8 @@ class Discovery:
             tiers.append(min(values.values()))
         else:
             tier = max(tiers) if tiers else NONE
+            if tier > HBM and self.cfg.ssd_enabled:
+                tier = self.external_tier(rank, key)
         if self.require_layout and not state.layout_verified:
             tier = NONE
         if tier:
@@ -333,6 +371,90 @@ class Discovery:
         if tier != previous:
             self.index.set(key, rank, tier)
 
+    def external_tier(self, rank: int, key: int) -> int:
+        # The connector checks every required group independently of local HBM.
+        state = self.ranks[rank]
+        if self.require_layout:
+            granularity = getattr(state, "contract", {}).get("cache_transfer_granularity")
+            if type(granularity) is not int or granularity <= 0 or state.key_depths[key] % granularity:
+                return NONE
+        tier = NONE
+        for group in self.cfg.group_modes:
+            external = (state.nodes[(group, n)].external_tier for n in state.evidence.get((group, key), {}))
+            best = min((t for t in external if t), default=NONE)
+            if not best:
+                return NONE
+            tier = max(tier, best)
+        return tier
+
+    def tier_tokens(
+        self, rank: int, key: int, local_prefix_tokens: int = 0, *, from_external: bool = False
+    ) -> tuple[int, int, int] | None:
+        """Token equivalents (HBM, DRAM, SSD) for a verified directory hit.
+
+        local_prefix_tokens is the longest verified HBM cut on the same request.
+        AscendStore loads the external suffix even when isolated HBM blocks
+        survive past that local cut. For hybrid groups charge a token once at
+        the slowest required tier. An aligned state contributes its endpoint
+        block only. Coefficients must be calibrated for this model and layout.
+        """
+        state = self.ranks[rank]
+        tier = state.published.get(key, NONE)
+        if from_external and tier == HBM:
+            tier = self.external_tier(rank, key)
+        if tier == NONE:
+            return None
+        depth = state.key_depths[key]
+        if tier == HBM:
+            return depth, 0, 0
+        if not self.cfg.ssd_enabled:
+            # Legacy CPU event stream used a worst-tier price for the whole prefix.
+            return 0, depth, 0
+        if not 0 <= local_prefix_tokens < depth:
+            return None
+        external_tokens = depth - local_prefix_tokens
+        if tier == DRAM:
+            return local_prefix_tokens, external_tokens, 0
+        ssd_spans = []
+        for group, mode in self.cfg.group_modes.items():
+            names = state.evidence[(group, key)]
+            # Distinct block identifiers can cover the same token prefix. Pick
+            # one complete chain; never splice unrelated aliases.
+            candidates = (
+                (state.nodes[(group, name)].external_tier, name)
+                for name in names
+                if state.nodes[(group, name)].external_tier
+            )
+            best_tier, name = min(candidates)
+            if best_tier != SSD:
+                continue
+            end = depth
+            while end > local_prefix_tokens:
+                node = state.nodes[(group, name)]
+                if node.external_tier != SSD:
+                    break  # All remaining external ancestors fit in DRAM.
+                parent = node.external_run_parent
+                if mode == "checkpoint":
+                    # A full group can establish this digest without retaining
+                    # the checkpoint group's preceding descriptor.
+                    start = end - len(node.tokens)
+                else:
+                    start = state.content[parent][1] if parent is not None else 0
+                start = max(start, local_prefix_tokens)
+                if "CPU" not in node.media:
+                    ssd_spans.append((start, end))
+                if mode == "checkpoint" or parent is None:
+                    break
+                name, end = parent, start
+        # Group block boundaries can differ. Merge overlapping SSD intervals
+        # so token-equivalent reload work is independent of group count.
+        ssd_tokens = 0
+        previous_end = local_prefix_tokens
+        for start, end in sorted(ssd_spans):
+            ssd_tokens += max(0, end - max(start, previous_end))
+            previous_end = max(previous_end, end)
+        return local_prefix_tokens, external_tokens - ssd_tokens, ssd_tokens
+
     def explain_rank(self, rank: int) -> dict:
         """Evidence diagnostics without exposing hashes or token IDs."""
         state = self.ranks[rank]
@@ -346,10 +468,18 @@ class Discovery:
             }
             for g in self.cfg.group_modes
         }
+        if self.cfg.ssd_enabled:
+            for detail in groups.values():
+                detail["block_tier_claims"] = {"HBM": 0, "DRAM": 0, "SSD": 0}
         keys = {g: {} for g in groups}
         for (group, name), node in state.nodes.items():
             detail = groups[group]
             detail["resident_nodes"] += bool(node.media)
+            if self.cfg.ssd_enabled:
+                copies = detail["block_tier_claims"]
+                copies["HBM"] += "GPU" in node.media
+                copies["DRAM"] += "CPU" in node.media
+                copies["SSD"] += "SSD" in node.media
             if name not in state.content:
                 detail["unresolved_nodes"] += 1
                 continue
@@ -416,8 +546,16 @@ V023_EVENT_FIELDS = {
     "BlockStored": (
         7,
         (
-            "block_hashes", "parent_block_hash", "token_ids", "block_size", "lora_id",
-            "medium", "lora_name", "extra_keys", "group_idx", "kv_cache_spec_kind",
+            "block_hashes",
+            "parent_block_hash",
+            "token_ids",
+            "block_size",
+            "lora_id",
+            "medium",
+            "lora_name",
+            "extra_keys",
+            "group_idx",
+            "kv_cache_spec_kind",
             "kv_cache_spec_sliding_window",
         ),
     ),

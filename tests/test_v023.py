@@ -1,8 +1,10 @@
+import time
 from types import SimpleNamespace as NS
 
 import msgpack
 import msgspec
 import pytest
+from conftest import remove, store
 from test_engine_events import request_and_blocks
 from test_engine_state import DirectClient, cached, layout
 from test_wire import upstream_classes
@@ -11,9 +13,11 @@ from kvcompass_ascend.active import native_inflight_counts, native_lb_view
 from kvcompass_ascend.cache_lookup_observer import install_cache_lookup_observer
 from kvcompass_ascend.engine_events import install_pool_event_adapter
 from kvcompass_ascend.engine_observer import install_engine_state
+from kvcompass_ascend.engine_state import EngineRegistry
 from kvcompass_ascend.engine_subscriber import EngineStateSubscriber
 from kvcompass_ascend.events import Discovery, decode_batch
 from kvcompass_ascend.index import ExactIndex
+from kvcompass_ascend.policy import RouterPolicy
 
 
 class BlockStored(msgspec.Struct, array_like=True, omit_defaults=True, tag=True):
@@ -341,3 +345,58 @@ def test_v023_lookup_preserves_native_two_item_result_and_ascend_group_tuple():
     frame, = frames
     assert frame["cached_tokens"] == 4 and frame["shared_prefix_boundary"] is None
     assert frame["group_lookups"][0]["hit_tokens"] == 4
+
+
+@pytest.mark.asyncio
+async def test_memcache_tiers_same_state_after_poll_and_snapshot(cfg):
+    """Native, external, and unverified notifications must never alias in replay."""
+    cfg.engine_state_enabled = cfg.engine_state_offload = cfg.ssd_enabled = cfg.cpu_enabled = True
+    cfg.gamma_ms_per_token, cfg.ssd_gamma_ms_per_token = 0.1, 0.5
+    cfg.group_modes = {0: "full"}
+    record = dict(
+        layout(),
+        vllm_abi="0.23.0",
+        engine_state_offload=True,
+        ssd_enabled=True,
+        cache_transfer_granularity=2,
+        eagle_full_group_ids=[],
+    )
+    record["groups"] = record["groups"][:1]
+    registry = EngineRegistry(record)
+    registry.tier_observer = NS(
+        fresh=lambda: True, deadline=time.monotonic() + 60, limit=100, shards={}, published={}
+    )
+    discovery = Discovery(cfg, ExactIndex(cfg.workers), require_layout=True)
+    sub = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))
+    await sub.restore()
+
+    registry.ingest([store(hashes=(10,), tokens=(1, 2))])
+    # A connector's ordinary CPU/SSD notification cannot establish residency.
+    registry.ingest([store(medium="CPU"), store(medium="SSD")])
+    await sub.poll()
+    assert cached(discovery) == [2, 0]
+    registry.ingest_tiers([store(medium="CPU"), store(medium="SSD")])
+    await sub.poll()
+    assert cached(discovery) == [4, 0]
+    assert registry.nodes[(0, "i:10")]["media"] == ["CPU", "GPU", "SSD"]
+
+    registry.ingest_tiers([remove([20], medium="CPU")])
+    await sub.poll()
+    policy = RouterPolicy(cfg, discovery)
+    tokens = [1, 2, 3, 4, 5]
+    policy.running = policy.waiting = [0, 0]
+    decision = policy.decide(tokens)
+    assert decision.tier_tokens[0] == (2, 0, 2)
+    await sub.restore()
+    assert policy.decide(tokens).tier_tokens[0] == (2, 0, 2)
+
+    discovery.ranks[0].tier_valid_until = time.monotonic() - 1
+    assert not discovery.fresh(0)
+    registry.tier_observer.fresh = lambda: False
+    with pytest.raises(ValueError, match="tier_evidence_stale"):
+        await sub.poll()
+    registry.tier_observer.fresh = lambda: True
+    registry.ingest([remove([10])])
+    registry.ingest_tiers([remove([10], medium="CPU"), remove([10], medium="SSD")])
+    await sub.restore()
+    assert cached(discovery) == [0, 0]

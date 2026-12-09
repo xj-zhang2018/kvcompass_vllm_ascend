@@ -24,6 +24,7 @@ def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3,
         checks["active_enabled"] = status.get("effective_active") is True
     if expected_config and expected_config.engine_state_enabled:
         checks["authoritative_state"] = status.get("engine_state_enabled") is True
+        checks["storage_tiers"] = status.get("ssd_enabled", False) is expected_config.ssd_enabled
         checks["offload_scope"] = (
             status.get("engine_state_offload", False) is expected_config.engine_state_offload
         )

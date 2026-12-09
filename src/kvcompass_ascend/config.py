@@ -52,7 +52,7 @@ class Config:
     max_nodes_per_rank: int = 131072
     # Verified single-host state snapshots; legacy PUB remains an explicit compatibility mode.
     engine_state_enabled: bool = True
-    engine_state_offload: bool = False  # Connector deployments publish the local HBM directory only.
+    engine_state_offload: bool = False  # AscendStore async offload; external medium evidence is opt-in.
     engine_state_host: str = "127.0.0.1"
     engine_state_base_port: int = 7557
     engine_state_period_s: float = 0.1
@@ -67,7 +67,7 @@ class Config:
     metrics_period_s: float = 0.1
     metrics_ttl_s: float = 2.0
     beta_ms_per_token: list[float] = field(default_factory=lambda: [0.1] * 4)
-    gamma_ms_per_token: float = 0.0
+    gamma_ms_per_token: float = 0.0  # DRAM to HBM, ms per token
     network_ms: list[float] = field(default_factory=lambda: [0.0] * 4)
     queue_ms_per_request: float = 10.0
     running_ms_per_request: float = 1.0
@@ -95,6 +95,8 @@ class Config:
     migration_cooldown_s: float = 30.0
     migration_idle_s: float = 2.0
     migration_max_tokens: int = 8192
+    ssd_enabled: bool = False
+    ssd_gamma_ms_per_token: float = 0.0  # End-to-end SSD to HBM, including staging
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
@@ -118,6 +120,7 @@ class Config:
         for name in (
             "affinity_enabled",
             "cpu_enabled",
+            "ssd_enabled",
             "migration_enabled",
             "engine_state_enabled",
             "engine_state_offload",
@@ -138,16 +141,20 @@ class Config:
             raise ValueError("native_filter_bits must be 0/8/12/16/24/32")
         if self.index_backend != "native" and self.native_filter_bits:
             raise ValueError("membership filter applies only to native")
+        if self.ssd_enabled and not (
+            self.cpu_enabled and self.engine_state_offload and self.index_backend == "exact"
+        ):
+            raise ValueError("SSD routing requires CPU routing, offload EngineState and the exact index")
         if self.engine_state_offload and (
             not self.engine_state_enabled
             or self.hbm_load_mode != "off"
             or self.hbm_load_model is not None
-            or self.cpu_enabled
+            or (self.cpu_enabled and not self.ssd_enabled)
             or self.migration_enabled
         ):
             raise ValueError(
-                "offload EngineState requires engine_state_enabled and HBM progress, "
-                "CPU routing and migration off"
+                "offload EngineState requires engine_state_enabled and HBM progress off, with migration off; "
+                "CPU routing requires tier-aware offload"
             )
         if self.engine_contract is not None:
             from .engine_state import validate_contract
@@ -263,6 +270,7 @@ class Config:
             finite_number(getattr(self, name), name, positive=True)
         for name in ("running_ms_per_request", "gamma_ms_per_token", "lambda_max"):
             finite_number(getattr(self, name), name)
+        finite_number(self.ssd_gamma_ms_per_token, "ssd_gamma_ms_per_token", positive=self.ssd_enabled)
         finite_number(self.belief_alpha, "belief_alpha", positive=True)
         if not math.isfinite(self.running_ms_per_request) or self.running_ms_per_request < 0:
             raise ValueError("running_ms_per_request must be finite and nonnegative")
@@ -291,6 +299,8 @@ class Config:
         defaults = dict(
             engine_state_enabled=True,
             engine_state_offload=False,
+            ssd_enabled=False,
+            ssd_gamma_ms_per_token=0.0,
             engine_state_host="127.0.0.1",
             engine_state_base_port=7557,
             engine_state_period_s=0.1,

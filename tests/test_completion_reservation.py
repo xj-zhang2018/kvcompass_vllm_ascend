@@ -30,6 +30,8 @@ def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprin
     original.pop("affinity_native_pressure_guard")
     original.pop("affinity_native_gain_guard")
     for name in (
+        "ssd_enabled",
+        "ssd_gamma_ms_per_token",
         "engine_state_offload",
         "engine_state_host",
         "engine_state_base_port",
@@ -43,6 +45,8 @@ def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprin
         original.pop(name)
     expected = hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
     assert cfg.to_dict() == original and cfg.fingerprint() == expected
+    # Frozen using the same control on the pre-tier branch (7c49a0d).
+    assert cfg.fingerprint() == "b6ffeb4c7090c3f6a726a9cab4a9448c6c6acc329f6c6888046004bbf9802b30"
     assert cfg.prefill_reservation_release == "first_token"
 
 

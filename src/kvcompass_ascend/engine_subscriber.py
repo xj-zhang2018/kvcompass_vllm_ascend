@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import time
 
 import msgpack
@@ -71,7 +72,8 @@ def add_descriptor(discovery, rank, record):
     tokens, media = record["tokens"], record["media"]
     if group not in discovery.cfg.group_modes or name is None or name == parent:
         raise ValueError("invalid snapshot descriptor")
-    if not isinstance(media, list) or set(media) - {"GPU"} or not tokens:
+    allowed = {"GPU", "CPU", "SSD"} if discovery.cfg.ssd_enabled else {"GPU"}
+    if not isinstance(media, list) or set(media) - allowed or not tokens:
         raise ValueError("snapshot contains unsupported state")
     token_bytes(tokens)
     state = discovery.ranks[rank]
@@ -129,6 +131,15 @@ class EngineStateSubscriber:
         state.recovering = True
 
     def apply_updates(self, discovery, response):
+        if self.cfg.ssd_enabled:
+            deadline = response.get("tier_valid_until")
+            if (
+                type(deadline) not in (int, float)
+                or not math.isfinite(deadline)
+                or deadline <= time.monotonic()
+            ):
+                raise ValueError("expired or missing MemCache observation deadline")
+            discovery.ranks[self.rank].tier_valid_until = deadline
         for sequence, events in response["updates"]:
             if type(sequence) is not int or sequence != self.revision + 1:
                 raise ValueError("engine revision is not contiguous")

@@ -134,6 +134,7 @@ def install_engine_state(
         def converter(event):
             # Named fields are stable across map/array wire formats. Keep binary hashes as bytes.
             return {"type": type(event).__struct_config__.tag, **asdict(event)}
+
     registry = EngineRegistry(layout, max_nodes=max_nodes)
     pools = {scheduler.kv_cache_manager.block_pool}
     pools.update(m.block_pool for m in scheduler.kv_cache_manager.coordinator.single_type_managers)
@@ -208,6 +209,11 @@ def install_engine_state(
             return result
 
         pool.reset_prefix_cache = wraps(reset)(observed_reset)
+    if registry.contract.get("ssd_enabled"):
+        from .store_tiers import install_store_tier_observer
+
+        registry.tier_observer = install_store_tier_observer(scheduler, registry)
+        atexit.register(registry.tier_observer.close)
     scheduler._kvcompass_engine_registry = registry
     sample()
     if start_server:
@@ -227,6 +233,8 @@ def install_engine_state(
             try:
                 return shutdown(*args, **kwargs)
             finally:
+                if registry.tier_observer is not None:
+                    registry.tier_observer.close()
                 server.close()
 
         scheduler.shutdown = closed

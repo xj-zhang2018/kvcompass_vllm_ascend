@@ -62,6 +62,13 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
         return None, None
     rank = decision.rank
     effective = [b * m for b, m in zip(decision.effective_belief, decision.matches)]
+    if cfg.ssd_enabled:
+        # Two replicas can reuse the same prefix but require different I/O for it.
+        advantage = [
+            cfg.beta_ms_per_token[r] * count - decision.reload_ms[r] for r, count in enumerate(effective)
+        ]
+    else:
+        advantage = effective
     counts = list(policy.native_inflight)
     detail = {
         "mode": admission_mode(cfg),
@@ -71,6 +78,8 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
         "candidate_inflight_skew": counts[rank] - min(counts),
         "max_inflight_skew": cfg.affinity_max_inflight_skew,
     }
+    if cfg.ssd_enabled:
+        detail["net_reuse_ms"] = advantage
     if cfg.affinity_native_gain_guard:
         try:
             evidence = native_gain_evidence(cfg, decision.to_dict(), native_view, prompt_tokens)
@@ -86,7 +95,7 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
         detail["gain_over_native_tokens"] = effective[rank] - effective[native_rank]
         if rank == native_rank:
             return "native_already_best", detail
-        if effective[rank] <= effective[native_rank]:
+        if advantage[rank] <= advantage[native_rank]:
             return "no_native_cache_advantage", detail
         if (
             native_view["waiting"][rank] > 0
@@ -95,7 +104,7 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
         ):
             return "kv_pressure", detail
         return None, detail
-    if effective[rank] <= min(effective):
+    if advantage[rank] <= min(advantage):
         return "no_cache_advantage", detail
     if (
         cfg.affinity_max_inflight_skew is not None
@@ -117,6 +126,8 @@ class PhaseReservations:
         reused = 0 if decision is None else decision.matches[rank] * decision.effective_belief[rank]
         cfg = self.policy.cfg
         work = cfg.beta_ms_per_token[rank] * max(0, prompt_tokens - reused)
+        if decision is not None and decision.reload_ms is not None:
+            work += decision.reload_ms[rank]
         prefill = work + service_ms(cfg, rank)
         # One decode occupancy unit, not max_tokens times an uncalibrated coefficient.
         decode = 0.0 if cfg.load_model == "calibrated_phase" else max(1.0, cfg.running_ms_per_request)

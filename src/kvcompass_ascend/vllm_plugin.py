@@ -203,7 +203,7 @@ def register():
 
             try:
                 cfg = Config.load(os.environ["KVCOMPASS_INPROCESS_CONFIG"])
-                for field in ("engine_state_enabled", "engine_state_offload"):
+                for field in ("engine_state_enabled", "engine_state_offload", "ssd_enabled"):
                     env_name = f"KVCOMPASS_{field.upper()}"
                     value = os.environ.get(env_name)
                     if value is not None and value != str(int(getattr(cfg, field))):

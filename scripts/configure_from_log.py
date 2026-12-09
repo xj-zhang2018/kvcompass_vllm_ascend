@@ -80,6 +80,8 @@ def generate_config(cfg, text):
         raise ValueError("DP layouts must agree on engine_state_offload")
     if not state_flags and (offload_flags[0] or cfg.engine_state_offload):
         raise ValueError("engine_state_offload requires explicit EngineState layouts")
+    if any(layout.get("ssd_enabled", False) is not cfg.ssd_enabled for layout in layouts.values()):
+        raise ValueError("tier mode must match all engine layouts; supply measured DRAM/SSD costs")
     if state_flags:
         if len(state_flags) != len(layouts) or any(
             type(flag) is not bool or flag != state_flags[0] for flag in state_flags
