@@ -1,6 +1,8 @@
 """Sample scheduler-owned CPU metadata at native call boundaries; do not query a device or cache again."""
 
 import atexit
+import json
+import logging
 import os
 import time
 from collections import OrderedDict
@@ -8,6 +10,40 @@ from functools import wraps
 from inspect import signature
 
 from .engine_state import EngineRegistry, EngineStateServer
+
+LOG = logging.getLogger("vllm.kvcompass_ascend.engine_observer")
+
+
+def trace_store_steps(output, rank):
+    """Report the native connector's save plan after scheduling, without consuming any of its state."""
+    if not output.num_scheduled_tokens:
+        return
+    cached = output.scheduled_cached_reqs
+    phases = dict.fromkeys(set(cached.req_ids).difference(getattr(cached, "resumed_req_ids", ())), "running")
+    phases.update((request.req_id, "new") for request in output.scheduled_new_reqs)
+    metadata = getattr(output, "kv_connector_metadata", None)
+    saves = {}
+    for request in getattr(metadata, "requests", ()):
+        saves.setdefault(request.req_id, []).append(
+            {
+                key: getattr(request, key, None)
+                for key in ("can_save", "save_start_token", "save_end_token", "target_token_len")
+            }
+        )
+    for request_id, count in output.num_scheduled_tokens.items():
+        LOG.info(
+            "KVCOMPASS_STORE_STEP %s",
+            json.dumps(
+                dict(
+                    rank=rank,
+                    request_id=request_id,
+                    scheduled_tokens=count,
+                    phase=phases.get(request_id, "unknown"),
+                    saves=saves.get(request_id, []),
+                ),
+                separators=(",", ":"),
+            ),
+        )
 
 
 def validate_offload_connector(scheduler, layout):
@@ -182,10 +218,17 @@ def install_engine_state(
         return take(*args, **kwargs)
 
     schedule, update = scheduler.schedule, scheduler.update_from_output
+    trace_steps = offload and os.getenv("KVCOMPASS_TRACE_STORE_STEPS", "0") == "1"
 
     @wraps(schedule)
     def scheduled(*args, **kwargs):
         result = schedule(*args, **kwargs)
+        if trace_steps:
+            try:
+                trace_store_steps(result, layout["rank"])
+            except Exception:
+                # Probe logs are best effort. Never change the native output or fail an EngineCore step.
+                pass
         sample()
         return result
 

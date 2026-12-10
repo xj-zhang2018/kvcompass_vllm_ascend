@@ -85,6 +85,21 @@ def reset_local(client):
     raise RuntimeError("local HBM reset did not finish on the dedicated calibration service")
 
 
+def wait_for_measurement(status, cfg, rank, old_generation=-1, timeout=60):
+    # A native HBM reset can temporarily invalidate the API subscriber's snapshot.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            epoch = measurement_epoch(status, cfg)
+            if local_status(status)["discovery"]["ranks"][rank]["recovery_generation"] > old_generation:
+                return epoch
+            raise ValueError("waiting for the local reset to reach the API subscriber")
+        except (OSError, ValueError, RuntimeError) as exc:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"measurement state did not recover: {exc}") from exc
+            time.sleep(0.25)
+
+
 def collect(work, directory, client, cfg_path, lengths, tail, rank, repeats):
     tool = "calibrate_store_tiers.py"
     cfg = Config.load(cfg_path)
@@ -124,21 +139,7 @@ def collect(work, directory, client, cfg_path, lengths, tail, rank, repeats):
                     old_generation = local_status(status)["discovery"]["ranks"][rank]["recovery_generation"]
                     reset_local(client)
                     run("store_calibration_pool.py", "place", "--tier", tier, "--manifest", manifest)
-                # A native HBM reset can temporarily invalidate the subscriber's snapshot.
-                deadline = time.monotonic() + 60
-                while True:
-                    try:
-                        measurement_epoch(status, cfg)
-                        if (
-                            local_status(status)["discovery"]["ranks"][rank]["recovery_generation"]
-                            > old_generation
-                        ):
-                            break
-                        raise ValueError("waiting for the local reset to reach the API subscriber")
-                    except (OSError, ValueError, RuntimeError) as exc:
-                        if time.monotonic() >= deadline:
-                            raise RuntimeError(f"measurement state did not recover: {exc}") from exc
-                        time.sleep(0.25)
+                wait_for_measurement(status, cfg, rank, old_generation)
                 run(
                     tool,
                     "sample",

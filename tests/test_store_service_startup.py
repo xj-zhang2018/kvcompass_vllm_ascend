@@ -94,6 +94,11 @@ def test_three_phases_share_layout_and_use_measured_costs_only(tmp_path, monkeyp
     assert Config.load(p).engine_contract["cache_transfer_granularity"] == 4
     assert env["KVCOMPASS_ACTIVE_PASSTHROUGH"] == env["VLLM_SERVER_DEV_MODE"] == "0"
     assert env["KVCOMPASS_SSD_ENABLED"] == "1" and env["KVCOMPASS_API_HOST"] == "0.0.0.0"
+    for phase in (bootstrap, measure, env):
+        assert phase["KVCOMPASS_ENGINE_STATE_LOCAL_EVENTS"] == "1"
+        assert json.loads(phase["KVCOMPASS_KV_EVENTS_CONFIG"]) == dict(
+            enable_kv_cache_events=False, publisher="null"
+        )
     assert active.upstream == "http://127.0.0.1:8811"
     assert json.loads(env["KV_TRANSFER_CONFIG"])["kv_connector_extra_config"] == dict(
         channel="host_shm",

@@ -1,6 +1,6 @@
 # vLLM-Ascend 0.30 单机三级 KV 调度
 
-`kvcompass_zxj` 将同一请求可复用的本地 NPU HBM 前缀和 MemCache DRAM、SSD 后缀纳入 DP 选路。AscendStore 和 MemCache 执行实际回载。推理 API 使用 8811。每个 DP rank 的 KV events、replay、EngineState 及 MemCache RPC/HTTP 使用各自的端口。
+`kvcompass_zxj` 将同一请求可复用的本地 NPU HBM 前缀和 MemCache DRAM、SSD 后缀纳入 DP 选路。AscendStore 和 MemCache 执行实际回载。推理 API 使用 8811。各 DP rank 的 EngineState 和 MemCache RPC/HTTP 使用各自的端口。三级服务从 EngineCore 本地 BlockPool 获取 HBM 事件，AscendStore 全局 KV 事件关闭，ZMQ publisher 使用 null。外池位置来自 MemCache 可读副本。
 
 ## 准备测试环境
 
@@ -31,6 +31,24 @@ export DP_SIZE="${DP_SIZE:-4}" TP_SIZE="${TP_SIZE:-2}"
 
 示例默认单机 DP4×TP2，需要 8 张卡；DP2×TP4 则分别导出 2 和 4。用 `DEVICE_IDS` 指定实际设备清单。保留原服务的模型长度、量化、内存占比、编译和 MTP 配置。脚本支持 `MAX_MODEL_LEN`、`MAX_NUM_BATCHED_TOKENS`、`MAX_NUM_SEQS`、`QUANTIZATION`、`GPU_MEMORY_UTILIZATION`、`EXECUTION_MODE`、`COMPILATION_CONFIG`、`SPECULATIVE_CONFIG` 和原有的 `KV_TRANSFER_CONFIG` JSON。其他 vLLM 参数在命令末尾用 `--` 传入，校准和正式运行两次传相同参数。
 
+## 多 chunk 实机验收
+
+在独占测试池、空闲 8811、与原测试相同的模型、MTP、DP/TP 和批预算上执行。下面保留现场的 4096 预算，给 5761 和 32769 token 请求各发一次冷请求，再各发一次本地缓存清空后的重放。校准和正式服务的指令见后两节。
+
+```bash
+export MAX_NUM_BATCHED_TOKENS=4096
+export VERIFY="$PWD/logs/chunk-$(date +%Y%m%d-%H%M%S)"
+python scripts/probe_chunked_store.py --work "$VERIFY" \
+    --lengths 5761,32769 --min-replay 5120,32000
+```
+
+如果 run 3 的 `measure.json` 和当前部署布局一致，命令可加 `--config "$OLD_WORK/measure.json"` 直接进入 measure。省略时会先启动 bootstrap 获取布局。两种方式都不会使用旧实验的请求样本。默认 `--rank 0`。推理请求使用一个输出 token，配置的最大模型长度须覆盖最长输入和输出。如果模型上限为 32768，可用 `--lengths 5761,32001 --min-replay 5120,30720`。每档的最低外部回载量由 `--min-replay` 指定，和需要写入的所有完整 Full Attention 页分别核验。
+
+- `5761.json` 和 `32769.json` 记录实际 `cold_steps`，含每步调度 token 数和提交给 connector 的保存区间。批预算是上限，Mamba 对齐可能改变每步的实际长度。
+- `after_cold.groups` 给出按组、物理分片验证的可读深度。Full 组要求全部可保存的完整页，缺失项记录在 `missing_full_pages`。Mamba 组记录真实 checkpoint 深度和未凑齐的分片。测试先写出冷请求的物理覆盖报告，再清本地 HBM。重放可能补写数据。
+- `replay.local` 必须为 0，`replay.external` 必须与客户端命中一致，并达到指定下限。任一档失败会保留该档 JSON 和 `measure/vllm.log` 并退出。冷请求的物理键数、各组共同可恢复的 token 数、后续回载时间分别报告。
+- 独立验收不会预热同一 prompt、主动迁移或删除外池键。探针临时开启 `KVCOMPASS_TRACE_STORE_STEPS=1`，仅记录请求 ID、rank 和保存计划，正式服务默认关闭逐步日志。
+
 ## 首次测量，无需预填 DRAM 或 SSD 价格
 
 ```bash
@@ -40,7 +58,7 @@ python scripts/first_run_store_tiers.py --work "$WORK"
 
 `--work` 指向新目录。程序先在 8811 启动 bootstrap 服务，从每个 EngineCore 实际布局提取分组、页大小、MTP 回看、模型与拓扑，测量各 rank 的冷 prefill 斜率 β，并为同构设备生成共享 β。随后退出该进程，在同一 8811 启动 measure 服务，保留真实 connector 和引擎完成反馈，通过原生 selector 派发。此时 `effective_active=false` 是预期状态。采样成功后自动退出测量服务并生成配置。
 
-默认固定 rank 0、串行请求，使用三个按实际页几何取整的命中长度，每档三组配对。每组先用唯一 token 前缀冷预热，三次测量使用同一份 token ID、rank、命中长度、剩余 prefill 和 1 个输出 token。MetaService 查询与介质准备均在 TTFT 计时区间以外。要覆盖业务长度，可加 `--lengths 8192,16384,32768 --repeats 5 --rank 0`，实际长度必须满足报告的对齐和模型上下文限制。若各 rank 的设备或 I/O 性能不同，应另选代表 rank 在新工作目录复测；目前配置给所有 rank 使用同一对回载系数。
+默认固定 rank 0、串行请求，使用三个按实际页几何取整的命中长度，每档三组配对。每组使用唯一 token 前缀。有 MTP 回看且含 Mamba 的夹具先用 L+1 token 的前缀建立目标状态，再在同一 rank 预热完整回看请求，按组验证 L 处 Mamba 全部分片及所有必需的 Full 页。每阶段的 *.coverage.json 列出分组、深度、列出的分片数和可读数。三次计时使用同一份 token ID、rank、命中长度、剩余 prefill 和 1 个输出 token。MetaService 查询与介质准备均在 TTFT 计时区间以外。要覆盖业务长度，可加 `--lengths 8192,16384,32768 --repeats 5 --rank 0`，实际长度必须满足报告的对齐和模型上下文限制。若各 rank 的设备或 I/O 性能不同，应另选代表 rank 在新工作目录复测；目前配置给所有 rank 使用同一对回载系数。
 
 | 样本 | 准备及验收 |
 |---|---|

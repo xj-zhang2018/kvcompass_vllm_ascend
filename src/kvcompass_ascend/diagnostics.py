@@ -20,7 +20,7 @@ from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
 from .cache_lookup_observer import install_cache_lookup_observer
 from .cache_replacement import configure_cache_replacement
 from .checkpoint_observer import install_checkpoint_observer
-from .engine_events import install_pool_event_adapter
+from .engine_events import enable_local_pool_events, install_pool_event_adapter
 from .hybrid_retention import configure_retention
 from .layout import capacity_profile, resolve_dp_rank, resolve_global_dp_size
 
@@ -155,9 +155,22 @@ class InspectAsyncScheduler(AsyncScheduler):
             if not record["engine_state_enabled"]:
                 raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD requires KVCOMPASS_ENGINE_STATE_ENABLED=1")
             record["engine_state_offload"] = True
+        local_events = os.environ.get("KVCOMPASS_ENGINE_STATE_LOCAL_EVENTS", "0")
+        if local_events not in ("0", "1"):
+            raise ValueError("KVCOMPASS_ENGINE_STATE_LOCAL_EVENTS must be 0/1")
+        if local_events == "1":
+            if state_offload != "1" or legacy:
+                raise ValueError("local pool events require modern offload EngineState")
+            enable_local_pool_events(self, pools)
+            record["engine_state_event_source"] = "local_block_pools"
+            record["ascend_store_kv_events"] = self.connector.connector_scheduler.enable_kv_events
+            record["prefix_caching_hash_algo"] = self.cache_config.prefix_caching_hash_algo
         tier_flag = os.environ.get("KVCOMPASS_SSD_ENABLED", "0")
         if tier_flag not in ("0", "1") or (tier_flag == "1" and state_offload != "1"):
             raise ValueError("KVCOMPASS_SSD_ENABLED requires 0/1 and offload EngineState when enabled")
+        if tier_flag == "1" or local_events == "1":
+            pool_scheduler = getattr(getattr(self, "connector", None), "connector_scheduler", None)
+            record["cache_transfer_granularity"] = getattr(pool_scheduler, "cache_transfer_granularity", None)
         if tier_flag == "1":
             record["ssd_enabled"] = True
             # Ascend propagates the EAGLE/MTP decision to merged groups.
@@ -167,8 +180,6 @@ class InspectAsyncScheduler(AsyncScheduler):
                 for g in groups
                 if g["kind"] == "full_attention" and managers[g["group_idx"]].use_eagle
             ]
-            pool_scheduler = getattr(getattr(self, "connector", None), "connector_scheduler", None)
-            record["cache_transfer_granularity"] = getattr(pool_scheduler, "cache_transfer_granularity", None)
             if not legacy:
                 # v0.30 passes only the block-aligned local hit to AscendStore.
                 record["store_hbm_prefix_alignment"] = self.block_size

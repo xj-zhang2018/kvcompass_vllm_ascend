@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import re
 import time
 from collections import defaultdict, deque
@@ -134,7 +135,7 @@ def owned_keys(keys, model, groups, ends):
     return selected
 
 
-def required_keys(contract, ends, hit):
+def required_keys(contract, ends, hit, full_end, require_checkpoint):
     prefixes = contract.get("store_key_prefixes")
     if not prefixes:
         raise ValueError("missing physical shard layout; launch measure with KVCOMPASS_CALIBRATION_KEYS=1")
@@ -146,7 +147,12 @@ def required_keys(contract, ends, hit):
         group, size = g["group_idx"], g["block_size"]
         if hit % size:
             raise ValueError("target hit depth must align with every cache group's page size")
-        depths = range(size, hit + 1, size) if g["kind"] == "full_attention" else [hit]
+        if g["kind"] == "full_attention":
+            depths = range(size, full_end + 1, size)
+        elif require_checkpoint:
+            depths = [hit]
+        else:
+            continue
         for depth in depths:
             if depth not in by_depth:
                 raise ValueError(
@@ -172,29 +178,40 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
 
 
-def seed(args, pool):
-    if args.manifest.exists():
-        raise FileExistsError(args.manifest)
-    cfg = Config.load(args.config)
-    if not 0 <= args.rank < cfg.workers:
-        raise ValueError("rank outside configured DP topology")
-    tokens = json.loads(args.prompt_tokens.read_text())
-    if not isinstance(tokens, list) or len(tokens) < 2:
-        raise ValueError("need an array of rendered prompt token IDs")
-    token_bytes(tokens)
-    hit = args.hit_tokens if args.hit_tokens is not None else len(tokens) - 1
-    if not 0 < hit < len(tokens):
-        raise ValueError("target hit must be positive and shorter than the fixture prompt")
-    before = pool.all_keys()
-    options = SimpleNamespace(model=cfg.served_model, output_tokens=1, ignore_eos=True)
-    with httpx.Client(base_url=cfg.upstream, timeout=cfg.request_timeout_s, trust_env=False) as client:
-        warm = complete(client, options, tokens, args.rank, "seed", [])
-    if warm["failed"] or warm["cached_tokens"] != 0:
-        raise ValueError(f"seed requires a successful cold request on the chosen rank: {warm}")
+def coverage_by_depth(contract, ends, expected, listed, media):
+    rows = {}
+    for key in expected:
+        match = STORE_KEY.fullmatch(key)
+        group, depth = int(match["group"]), ends[match["hash"]]
+        row = rows.setdefault((group, depth), dict(expected=0, listed=0, readable=0))
+        row["expected"] += 1
+        row["listed"] += int(key in listed)
+        row["readable"] += int(bool(media.get(key, set()) & {"DRAM", "SSD"}))
+    return [
+        dict(
+            group=g["group_idx"],
+            kind=g["kind"],
+            block_size=g["block_size"],
+            depths=[
+                dict(tokens=depth, **counts)
+                for (group, depth), counts in sorted(rows.items())
+                if group == g["group_idx"]
+            ],
+        )
+        for g in contract["groups"]
+    ]
 
+
+def wait_for_seed(args, cfg, pool, before, tokens, hit, phase, cached, previous_epoch=None):
     epoch, contract, nodes = asyncio.run(snapshot_with_epoch(cfg, args.rank))
+    if contract != cfg.engine_contract or (previous_epoch is not None and epoch != previous_epoch):
+        raise ValueError("seed requests must share the calibrated layout and EngineCore epoch")
     model, groups, ends = prefix_ownership(contract, nodes, tokens)
-    required = required_keys(contract, ends, hit)
+    # Native AscendStore saves complete transfer units. Wait for every Full
+    # Attention guard page too: a quiet interval alone cannot prove tail coverage.
+    granularity = math.lcm(*groups.values())
+    full_end = (len(tokens) - 1) // granularity * granularity
+    required = required_keys(contract, ends, hit, full_end, require_checkpoint=phase != "prefix")
     if owned_keys(before, model, groups, ends):
         raise ValueError("fixture overlaps pre-existing store keys; generate a fresh prompt")
 
@@ -210,21 +227,99 @@ def seed(args, pool):
         if keys != previous:
             previous, stable_from = keys, time.monotonic()
         expected = required | expected_siblings(keys, contract["store_key_prefixes"])
-        if keys == expected and time.monotonic() - stable_from >= 2:
+        ready = keys == expected and time.monotonic() - stable_from >= 2
+        expired = time.monotonic() >= deadline
+        if ready or expired:
             media = pool.media(sorted(keys))
-            if all(media[key] & {"DRAM", "SSD"} for key in keys):
-                break
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"fixture incomplete/unreadable: {len(expected - keys)} physical shards missing"
-            )
+            complete = ready and all(media[key] & {"DRAM", "SSD"} for key in keys)
+            if complete or expired:
+                coverage = dict(
+                    phase=phase,
+                    rank=args.rank,
+                    config_sha256=cfg.fingerprint(),
+                    engine_epoch=epoch,
+                    prompt_sha256=digest(tokens),
+                    prompt_tokens=len(tokens),
+                    target_hit_tokens=hit,
+                    expected_full_end=full_end,
+                    cached_tokens=cached,
+                    complete=complete,
+                    groups=coverage_by_depth(contract, ends, expected, keys, media),
+                )
+                path = args.manifest.with_suffix(f".{phase}.coverage.json")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(coverage, indent=2) + "\n", encoding="utf-8")
+                if not complete:
+                    raise TimeoutError(
+                        f"fixture incomplete/unreadable: {len(expected - keys)} physical shards missing; "
+                        f"see group, token depth and readable shard counts in {path}"
+                    )
+                return epoch, model, ends, keys
         time.sleep(0.5)
+
+
+def seed(args, pool):
+    if args.manifest.exists():
+        raise FileExistsError(args.manifest)
+    cfg = Config.load(args.config)
+    if not 0 <= args.rank < cfg.workers:
+        raise ValueError("rank outside configured DP topology")
+    tokens = json.loads(args.prompt_tokens.read_text())
+    if not isinstance(tokens, list) or len(tokens) < 2:
+        raise ValueError("need an array of rendered prompt token IDs")
+    token_bytes(tokens)
+    hit = args.hit_tokens if args.hit_tokens is not None else len(tokens) - 1
+    if not 0 < hit < len(tokens):
+        raise ValueError("target hit must be positive and shorter than the fixture prompt")
+    if not cfg.engine_contract:
+        raise ValueError("seed requires the actual engine layout bound during bootstrap")
+    two_stage = (
+        not args.single_cold
+        and len(tokens) > hit + 1
+        and any(group["kind"] == "mamba" for group in cfg.engine_contract["groups"])
+    )
+    options = SimpleNamespace(model=cfg.served_model, output_tokens=1, ignore_eos=True)
+    before = pool.all_keys()
+    with httpx.Client(base_url=cfg.upstream, timeout=cfg.request_timeout_s, trust_env=False) as client:
+        cold = tokens[: hit + 1] if two_stage else tokens
+        warm = complete(client, options, cold, args.rank, "seed", [])
+        if warm["failed"] or warm["cached_tokens"] != 0:
+            raise ValueError(f"seed requires a successful cold request on the chosen rank: {warm}")
+        epoch, model, ends, keys = wait_for_seed(
+            args,
+            cfg,
+            pool,
+            before,
+            cold,
+            hit,
+            "prefix" if two_stage else "seed",
+            0,
+        )
+        if two_stage:
+            # A shorter prompt offers the target Mamba replay boundary. The
+            # original prompt then provides the local lookahead for MTP.
+            warm = complete(client, options, tokens, args.rank, "lookahead", [])
+            cached = warm["cached_tokens"]
+            if warm["failed"] or type(cached) is not int or not 0 <= cached <= len(cold):
+                raise ValueError(f"lookahead warm-up exceeded the seeded prefix or failed: {warm}")
+            epoch, model, ends, keys = wait_for_seed(
+                args,
+                cfg,
+                pool,
+                before,
+                tokens,
+                hit,
+                "lookahead",
+                cached,
+                previous_epoch=epoch,
+            )
+    all_new_keys_digest = digest(sorted(keys))
     tails = sorted(key for key in keys if ends[STORE_KEY.fullmatch(key)["hash"]] > hit)
     keys = sorted(keys - set(tails))
     manifest = dict(
         schema=1,
         hit_tokens=hit,
-        cold_seed_new_keys_sha256=digest(sorted(new)),
+        cold_seed_new_keys_sha256=all_new_keys_digest,
         tail_keys=tails,
         tail_keys_sha256=digest(tails),
         keys=keys,
@@ -289,6 +384,11 @@ def main():
         p.add_argument("--manifest", type=Path, required=True)
         p.add_argument("--timeout", type=int, default=120)
         if command == "seed":
+            p.add_argument(
+                "--single-cold",
+                action="store_true",
+                help="send the entire fixture once to diagnose single-request offload coverage",
+            )
             p.add_argument("--rank", type=int, required=True)
             p.add_argument("--hit-tokens", type=int, help="target reusable prefix length")
             p.add_argument("--config", required=True)

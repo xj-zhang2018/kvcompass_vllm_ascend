@@ -53,6 +53,7 @@ def launch(phase, path, run):
         KVCOMPASS_OBSERVE_EVENTS="1",
         KVCOMPASS_ENGINE_STATE_ENABLED="1",
         KVCOMPASS_ENGINE_STATE_OFFLOAD="1",
+        KVCOMPASS_ENGINE_STATE_LOCAL_EVENTS="1",
         KVCOMPASS_CALIBRATION_KEYS="1",
         KVCOMPASS_ENGINE_STATE_BASE_PORT=str(cfg.engine_state_base_port),
         KVCOMPASS_SSD_ENABLED="0" if phase == "measure" else "1",
@@ -69,16 +70,7 @@ def launch(phase, path, run):
         KVCOMPASS_RECOVERY_REQUEST_FILE=str(run / "recovery"),
         VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES="0",
         KV_TRANSFER_CONFIG=json.dumps(transfer),
-        KVCOMPASS_KV_EVENTS_CONFIG=json.dumps(
-            dict(
-                enable_kv_cache_events=True,
-                publisher="zmq",
-                endpoint=f"tcp://*:{cfg.event_base_port}",
-                replay_endpoint=f"tcp://*:{cfg.replay_base_port}",
-                topic=cfg.topic,
-                buffer_steps=10000,
-            )
-        ),
+        KVCOMPASS_KV_EVENTS_CONFIG=json.dumps(dict(enable_kv_cache_events=False, publisher="null")),
     )
     if path:
         env["KVCOMPASS_INPROCESS_CONFIG"] = str(Path(path).resolve())

@@ -10,6 +10,25 @@ from functools import wraps
 LOG = logging.getLogger("vllm.kvcompass_ascend.engine_events")
 
 
+def enable_local_pool_events(scheduler, pools):
+    """Keep global AscendStore events off while observing native EngineCore HBM events."""
+    config = scheduler.kv_events_config
+    connector_scheduler = getattr(scheduler.connector, "connector_scheduler", None)
+    if (
+        config is None
+        or config.enable_kv_cache_events is not False
+        or config.publisher != "null"
+        or scheduler.enable_kv_cache_events is not False
+        or getattr(connector_scheduler, "enable_kv_events", None) is not False
+    ):
+        raise ValueError("local pool events require disabled AscendStore events and the null publisher")
+    # AscendStore workers use the shared launch config. Only these EngineCore-local
+    # flags feed the manager's prefix reuse reports and BlockPool admission/removal queues.
+    scheduler.kv_cache_manager.enable_kv_cache_events = True
+    for pool in pools:
+        pool.enable_kv_cache_events = True
+
+
 def split_stored_event(event, block_ends, chain_hashes, tokens, hash_unit, checkpoint):
     """Turn filtered hashes into truthful ranges using engine-known positions.
 
