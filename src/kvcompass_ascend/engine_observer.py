@@ -164,6 +164,20 @@ def install_engine_state(
     offload = layout.get("engine_state_offload", False)
     if offload:
         validate_offload_connector(scheduler, layout)
+        modern = str(layout.get("vllm_version", "")).split(".")[:2] == ["0", "30"]
+        if modern and {group["kind"] for group in layout["groups"]} == {"full_attention", "mamba"}:
+            from .store_checkpoint import install_store_checkpoint_split
+            from .store_checkpoint_progress import install_store_checkpoint_progress
+            from .store_checkpoint_projection import install_store_checkpoint_projection
+
+            pool = scheduler.connector.connector_scheduler
+            granularity = pool.cache_transfer_granularity
+            if install_store_checkpoint_split(scheduler, granularity):
+                install_store_checkpoint_progress(pool)
+                install_store_checkpoint_projection(scheduler)
+                layout["store_checkpoint_split"] = dict(
+                    transfer_granularity=granularity, tail_tokens=max(1, scheduler.num_prefill_lookahead)
+                )
     elif scheduler.vllm_config.kv_transfer_config is not None:
         raise ValueError("engine state supports standalone local HBM only")
     if converter is None:

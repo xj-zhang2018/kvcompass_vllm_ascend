@@ -18,7 +18,7 @@ from first_run_store_tiers import SCRIPTS, reset_local, run, server, wait_for_me
 from probe_cache_locality import complete
 from store_calibration_pool import StorePool
 
-from kvcompass_ascend.config import Config
+from kvcompass_ascend.config import Config, positive_int, strict_json
 from kvcompass_ascend.layout import parse_layouts
 
 
@@ -82,6 +82,19 @@ def send_request(client, options, tokens, rank, directory, pid, name):
     response = complete(client, options, tokens, rank, name, [])
     if response["failed"]:
         raise RuntimeError(f"{name} inference failed: {response}")
+    ids = response.get("output_token_ids")
+    output_count = (response.get("usage") or {}).get("completion_tokens")
+    if (
+        type(output_count) is not int
+        or output_count != 1
+        or not isinstance(ids, list)
+        or len(ids) != 1
+        or type(ids[0]) is not int
+        or ids[0] < 0
+    ):
+        raise ValueError(
+            f"{name} expected one generated token ID, received count={output_count}, IDs={ids!r}"
+        )
     rid = response["client_request_id"]
     end = finish_feedback(journal, offset, rid, rank, pid, started)
     return dict(
@@ -90,6 +103,7 @@ def send_request(client, options, tokens, rank, directory, pid, name):
         local=end["actual_local_cached_tokens"],
         external=end["actual_external_cached_tokens"],
         cached=response["cached_tokens"],
+        output_token_id=ids[0],
     )
 
 
@@ -118,7 +132,7 @@ def probe(cfg, client, pool, layout, directory, path, rank, length, timeout, min
         raise ValueError("multi-chunk Full Attention coverage requires a Full Attention group")
     status = directory / "status.json"
     epoch = measurement_epoch(status, cfg)
-    options = SimpleNamespace(model=cfg.served_model, output_tokens=1, ignore_eos=True)
+    options = SimpleNamespace(model=cfg.served_model, output_tokens=1, ignore_eos=True, return_token_ids=True)
     tokens = calibration_prompt(client, cfg.served_model, length)
     path.with_suffix(".tokens.json").write_text(json.dumps(tokens))
     pages = physical_pages(layout, tokens)
@@ -141,6 +155,19 @@ def probe(cfg, client, pool, layout, directory, path, rank, length, timeout, min
     )
     log = directory / "vllm.log"
     log_offset = log.stat().st_size
+    sparse = any(g["kind"] == "mamba" for g in layout["groups"])
+    required_depth = None
+    if sparse and layout.get("mamba_cache_mode") == "align":
+        policy = layout.get("store_checkpoint_split")
+        if not policy or policy["transfer_granularity"] != layout["cache_transfer_granularity"]:
+            raise ValueError("EngineCore did not install the AscendStore Mamba checkpoint split")
+        unit = policy["transfer_granularity"]
+        nominal = (length - 1) // unit * unit
+        # The native retention mask includes the replay page. Multi-module MTP can
+        # reserve a wider tail, in which case earlier allowed pages depend on its mask.
+        if 0 < nominal <= length - policy["tail_tokens"]:
+            required_depth = nominal
+    result["required_common_checkpoint_depth"] = required_depth
     try:
         asyncio.run(check_engine_epoch(cfg, rank, layout["engine_epoch"]))
         cold = result["cold"] = send_request(client, options, tokens, rank, directory, epoch[0], "cold")
@@ -150,7 +177,6 @@ def probe(cfg, client, pool, layout, directory, path, rank, length, timeout, min
         if len(steps) < 2 or sum(step["scheduled_tokens"] for step in steps) < length:
             raise ValueError("no complete multi-step schedule trace for this cold EngineCore request")
         deadline = time.monotonic() + timeout
-        sparse = any(g["kind"] == "mamba" for g in layout["groups"])
         while True:
             newly_visible = pool.all_keys() - before
             unexpected = newly_visible.difference(keys)
@@ -160,8 +186,11 @@ def probe(cfg, client, pool, layout, directory, path, rank, length, timeout, min
                 )
             coverage = physical_coverage(layout, pages, pool.media(sorted(newly_visible)))
             result["after_cold"] = coverage
-            beyond = max(coverage["common_checkpoint_depths"], default=0) >= minimum
-            if coverage["full_pages_complete"] and (not sparse or beyond):
+            common = coverage["common_checkpoint_depths"]
+            checkpoints_ok = not sparse or (
+                max(common, default=0) >= minimum and (required_depth is None or required_depth in common)
+            )
+            if coverage["full_pages_complete"] and checkpoints_ok:
                 break
             if time.monotonic() >= deadline:
                 break
@@ -176,16 +205,21 @@ def probe(cfg, client, pool, layout, directory, path, rank, length, timeout, min
         asyncio.run(check_engine_epoch(cfg, rank, layout["engine_epoch"]))
         if measurement_epoch(status, cfg) != epoch:
             raise RuntimeError("measurement API restarted during probe")
+        result["first_token_match"] = cold["output_token_id"] == replay["output_token_id"]
         result["passed"] = (
             coverage["full_pages_complete"]
-            and (not sparse or beyond)
+            and checkpoints_ok
             and replay["local"] == 0
             and isinstance(replay["external"], int)
             and minimum <= replay["external"] == replay["cached"]
+            and result["first_token_match"]
         )
         if not result["passed"]:
             raise RuntimeError(
-                "physical Full page coverage or external-only replay beyond the chunk budget failed"
+                f"physical Full pages complete={coverage['full_pages_complete']}, common checkpoint "
+                f"coverage={checkpoints_ok} (required depth {required_depth}), replay local/external/API="
+                f"{replay['local']}/{replay['external']}/{replay['cached']} (minimum {minimum}), "
+                f"greedy token cold/replay={cold['output_token_id']}/{replay['output_token_id']}"
             )
     except Exception as exc:
         result["error"] = str(exc)
@@ -195,12 +229,33 @@ def probe(cfg, client, pool, layout, directory, path, rank, length, timeout, min
         print(f"Cold-write and replay evidence: {path}", flush=True)
 
 
+def apply_launch_hints(path):
+    """Read only topology and service alias from a historical measurement."""
+    hint = strict_json(path.read_text())
+    if not isinstance(hint, dict) or hint.get("engine_state_offload") is not True or hint.get("ssd_enabled"):
+        raise ValueError("--config must be an offload measurement configuration")
+    contract, alias = hint.get("engine_contract"), hint.get("served_model")
+    if not isinstance(contract, dict) or not isinstance(alias, str) or not alias.strip():
+        raise ValueError("missing topology or served model in --config")
+    dp, tp = hint.get("workers"), contract.get("tensor_parallel_size")
+    positive_int(dp, "workers", maximum=16)
+    positive_int(tp, "tensor_parallel_size")
+    os.environ.setdefault("DP_SIZE", str(dp))
+    os.environ.setdefault("TP_SIZE", str(tp))
+    os.environ.setdefault("SERVED_MODEL_NAME", alias)
+    print(f"Using launch hints from {path}; measuring a fresh EngineCore layout.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--work", type=Path, required=True, help="new output directory on the isolated test host"
     )
-    parser.add_argument("--config", type=Path, help="optional measure.json from this model and topology")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="optional measure.json for DP/TP and served-model defaults; always bootstrap a new layout",
+    )
     parser.add_argument("--lengths", default="5761,32769")
     parser.add_argument("--min-replay", help="minimum external tokens for each length, comma-separated")
     parser.add_argument("--rank", type=int, default=0)
@@ -211,6 +266,8 @@ def main():
     args, extra = parser.parse_known_args()
     if extra and extra[0] != "--":
         parser.error("pass additional vllm arguments after --")
+    if args.config is not None:
+        apply_launch_hints(args.config)
     dp = int(os.environ.get("DP_SIZE", "4"))
     lengths = [int(n) for n in args.lengths.split(",")]
     minima = [int(n) for n in args.min_replay.split(",")] if args.min_replay else [None] * len(lengths)
@@ -222,28 +279,26 @@ def main():
         parser.error("timeouts must be positive")
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
-    config = args.config
+    config = work / "measure.json"
     with StorePool() as pool:
         pool.counters()
-        if config is None:
-            config = work / "measure.json"
-            with server("bootstrap", work, None, extra, args.startup_timeout) as (directory, _):
-                run(
-                    "configure_from_log.py",
-                    "--store-measurement",
-                    "--config",
-                    SCRIPTS.parent / "configs/dp4_tp2.json",
-                    "--log",
-                    directory / "vllm.log",
-                    "--workers",
-                    dp,
-                    "--served-model",
-                    os.environ.get("SERVED_MODEL_NAME", Config().served_model),
-                    "--namespace",
-                    f"chunk-probe:{work.name}:dp{dp}",
-                    "--output",
-                    config,
-                )
+        with server("bootstrap", work, None, extra, args.startup_timeout) as (directory, _):
+            run(
+                "configure_from_log.py",
+                "--store-measurement",
+                "--config",
+                SCRIPTS.parent / "configs/dp4_tp2.json",
+                "--log",
+                directory / "vllm.log",
+                "--workers",
+                dp,
+                "--served-model",
+                os.environ.get("SERVED_MODEL_NAME", Config().served_model),
+                "--namespace",
+                f"chunk-probe:{work.name}:dp{dp}",
+                "--output",
+                config,
+            )
         cfg = Config.load(config)
         os.environ["KVCOMPASS_TRACE_STORE_STEPS"] = "1"
         with server("measure", work, config, extra, args.startup_timeout) as (directory, _):

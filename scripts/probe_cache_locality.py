@@ -30,6 +30,23 @@ class DigestObserver(TimedObserver):
                     self.output_digest.update(choice["text"].encode("utf-8"))
 
 
+class TokenIdObserver(TimedObserver):
+    """Read generated completion IDs, including tokens that produce empty text."""
+
+    def __init__(self):
+        super().__init__()
+        self.token_ids = []
+
+    def object(self, obj):
+        super().object(obj)
+        for choice in obj.get("choices") or []:
+            ids = choice.get("token_ids")
+            if choice.get("index") == 0 and isinstance(ids, list) and ids:
+                if self.first_token_at is None:
+                    self.first_token_at = time.perf_counter()
+                self.token_ids.extend(ids)
+
+
 def complete(client, args, tokens, rank, name, records):
     row = {
         "case": name,
@@ -40,7 +57,10 @@ def complete(client, args, tokens, rank, name, records):
         "ttft_ms": None,
     }
     records.append(row)  # Retain failed attempts; never silently retry a cold sample.
-    observer = DigestObserver() if getattr(args, "output_digest", False) else TimedObserver()
+    if getattr(args, "return_token_ids", False):
+        observer = TokenIdObserver()
+    else:
+        observer = DigestObserver() if getattr(args, "output_digest", False) else TimedObserver()
     started = time.perf_counter()
     try:
         with client.stream(
@@ -53,6 +73,7 @@ def complete(client, args, tokens, rank, name, records):
                 "max_tokens": args.output_tokens,
                 "temperature": 0,
                 **({"ignore_eos": True} if getattr(args, "ignore_eos", False) else {}),
+                **({"return_token_ids": True} if isinstance(observer, TokenIdObserver) else {}),
                 "stream": True,
                 "stream_options": {"include_usage": True},
                 "request_id": row["client_request_id"],
@@ -63,6 +84,8 @@ def complete(client, args, tokens, rank, name, records):
             for chunk in response.iter_bytes():
                 observer.feed(chunk)
         usage = observer.usage or {}
+        if isinstance(observer, TokenIdObserver):
+            row["output_token_ids"] = observer.token_ids
         row.update(
             failed=observer.error or observer.first_token_at is None or not observer.saw_done,
             ttft_ms=(observer.first_token_at - started) * 1000 if observer.first_token_at else None,

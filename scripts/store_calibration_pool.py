@@ -209,9 +209,12 @@ def wait_for_seed(args, cfg, pool, before, tokens, hit, phase, cached, previous_
     model, groups, ends = prefix_ownership(contract, nodes, tokens)
     # Native AscendStore saves complete transfer units. Wait for every Full
     # Attention guard page too: a quiet interval alone cannot prove tail coverage.
-    granularity = math.lcm(*groups.values())
+    split = contract.get("store_checkpoint_split")
+    granularity = split["transfer_granularity"] if split else math.lcm(*groups.values())
     full_end = (len(tokens) - 1) // granularity * granularity
-    required = required_keys(contract, ends, hit, full_end, require_checkpoint=phase != "prefix")
+    required = required_keys(
+        contract, ends, hit, full_end, require_checkpoint=phase != "prefix" or bool(split)
+    )
     if owned_keys(before, model, groups, ends):
         raise ValueError("fixture overlaps pre-existing store keys; generate a fresh prompt")
 
@@ -273,15 +276,25 @@ def seed(args, pool):
         raise ValueError("target hit must be positive and shorter than the fixture prompt")
     if not cfg.engine_contract:
         raise ValueError("seed requires the actual engine layout bound during bootstrap")
-    two_stage = (
-        not args.single_cold
-        and len(tokens) > hit + 1
-        and any(group["kind"] == "mamba" for group in cfg.engine_contract["groups"])
-    )
+    has_mamba = any(group["kind"] == "mamba" for group in cfg.engine_contract["groups"])
+    split = cfg.engine_contract.get("store_checkpoint_split") if has_mamba else None
+    tail = split["tail_tokens"] if split else 1
+    if split:
+        granularity = split["transfer_granularity"]
+        if hit % granularity:
+            raise ValueError(f"target hit {hit} must align to the store transfer granularity {granularity}")
+        if tail > granularity:
+            raise ValueError(
+                f"required MTP tail {tail} exceeds transfer granularity {granularity}; "
+                "the short seed cannot retain the target as its replay boundary"
+            )
+        if len(tokens) < hit + tail:
+            raise ValueError(f"target {hit} needs at least {tail} trailing prompt tokens for MTP prefill")
+    two_stage = not args.single_cold and has_mamba and len(tokens) > hit + tail
     options = SimpleNamespace(model=cfg.served_model, output_tokens=1, ignore_eos=True)
     before = pool.all_keys()
     with httpx.Client(base_url=cfg.upstream, timeout=cfg.request_timeout_s, trust_env=False) as client:
-        cold = tokens[: hit + 1] if two_stage else tokens
+        cold = tokens[: hit + tail] if two_stage else tokens
         warm = complete(client, options, cold, args.rank, "seed", [])
         if warm["failed"] or warm["cached_tokens"] != 0:
             raise ValueError(f"seed requires a successful cold request on the chosen rank: {warm}")

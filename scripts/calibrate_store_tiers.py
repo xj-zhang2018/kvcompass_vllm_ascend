@@ -17,6 +17,7 @@ from probe_cache_locality import complete
 from smoke_active import correlated
 
 from kvcompass_ascend.config import Config
+from kvcompass_ascend.engine_state import LayoutContractMismatch, reported_contract_errors
 from kvcompass_ascend.engine_subscriber import StateClient
 from kvcompass_ascend.index import token_bytes
 
@@ -84,6 +85,8 @@ def check_evidence(row):
 
 def measurement_epoch(path, cfg):
     status = local_status(path)
+    if status.get("config_sha256") == cfg.fingerprint() and (errors := reported_contract_errors(status)):
+        raise LayoutContractMismatch("; ".join(errors))
     if (
         status.get("config_sha256") != cfg.fingerprint()
         or status.get("mode") != "active"

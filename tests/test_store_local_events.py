@@ -10,6 +10,45 @@ from test_v023 import offload_scheduler
 
 from kvcompass_ascend.engine_events import enable_local_pool_events, install_pool_event_adapter
 from kvcompass_ascend.engine_observer import install_engine_state
+from kvcompass_ascend.engine_state import layout_contract
+
+
+@pytest.mark.parametrize("tiers", [False, True])
+def test_offload_engine_installs_split_in_measurement_and_production(tiers, monkeypatch):
+    monkeypatch.setattr(
+        "kvcompass_ascend.store_tiers.install_store_tier_observer", lambda *args: NS(close=lambda: None)
+    )
+    scheduler = offload_scheduler()
+    scheduler.need_mamba_block_aligned_split = True
+    scheduler.num_prefill_lookahead = 1
+    scheduler._mamba_block_aligned_split = lambda req, n, local, external: n
+    pool = scheduler.connector.connector_scheduler
+    pool.cache_transfer_granularity = 2
+    pool.use_layerwise = pool.layerwise_offload = pool.tp_mismatch = pool.save_decode_cache = False
+    pool.kv_role = "kv_both"
+    pool.grouped_block_size = [2, 2]
+    pool.build_connector_meta = lambda output: None
+    record = dict(
+        layout(),
+        engine_state_offload=True,
+        vllm_version="0.30.0+ascend",
+        ssd_enabled=tiers,
+        cache_transfer_granularity=2,
+        eagle_full_group_ids=[],
+    )
+    registry = install_engine_state(scheduler, record, start_server=False)
+    expected = {"transfer_granularity": 2, "tail_tokens": 1}
+    assert registry.contract["store_checkpoint_split"] == expected
+    assert pool.build_connector_meta._kvcompass_store_checkpoint_progress
+    assert layout_contract(dict(record, ssd_enabled=False))["store_checkpoint_split"] == expected
+    request = NS(
+        num_computed_tokens=2,
+        num_tokens=5,
+        num_prompt_tokens=5,
+        has_encoder_inputs=False,
+        num_output_placeholders=0,
+    )
+    assert scheduler._mamba_block_aligned_split(request, 3) == 2
 
 
 def test_native_block_pool_reports_both_prefill_chunks_without_connector_events():

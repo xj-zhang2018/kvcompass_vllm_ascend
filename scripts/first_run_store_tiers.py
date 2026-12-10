@@ -18,6 +18,7 @@ from store_calibration_lookahead import fixture_guard, prepare_lookahead
 from store_calibration_pool import StorePool
 
 from kvcompass_ascend.config import Config
+from kvcompass_ascend.engine_state import LayoutContractMismatch
 from kvcompass_ascend.layout import parse_layouts
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -94,15 +95,19 @@ def wait_for_measurement(status, cfg, rank, old_generation=-1, timeout=60):
             if local_status(status)["discovery"]["ranks"][rank]["recovery_generation"] > old_generation:
                 return epoch
             raise ValueError("waiting for the local reset to reach the API subscriber")
+        except LayoutContractMismatch:
+            raise
         except (OSError, ValueError, RuntimeError) as exc:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"measurement state did not recover: {exc}") from exc
             time.sleep(0.25)
 
 
-def collect(work, directory, client, cfg_path, lengths, tail, rank, repeats):
+def collect(work, directory, client, cfg_path, lengths, tail, rank, repeats, *, startup_timeout=60):
     tool = "calibrate_store_tiers.py"
     cfg = Config.load(cfg_path)
+    status = directory / "status.json"
+    wait_for_measurement(status, cfg, rank, timeout=startup_timeout)
     for length in lengths:
         for rep in range(repeats):
             pair = f"{length}-{rep}"
@@ -133,7 +138,6 @@ def collect(work, directory, client, cfg_path, lengths, tail, rank, repeats):
             tiers = ["dram", "ssd"] if rep % 2 == 0 else ["ssd", "dram"]
             for tier in ["hbm", *tiers]:
                 prepare_lookahead(cfg_path, tokens, manifest, rank, length)
-                status = directory / "status.json"
                 old_generation = -1
                 if tier != "hbm":
                     old_generation = local_status(status)["discovery"]["ranks"][rank]["recovery_generation"]
@@ -208,7 +212,7 @@ def main():
         )
         unit = max(align, math.ceil(1024 / align) * align)
         lengths = [int(v) for v in args.lengths.split(",")] if args.lengths else [unit, 2 * unit, 4 * unit]
-        tail = fixture_guard(layout) + 1
+        tail = max(fixture_guard(layout) + 1, layout.get("store_checkpoint_split", {}).get("tail_tokens", 1))
         maximum = layout["runtime_limits"]["max_model_len"]
         if (
             tail < 1
@@ -232,7 +236,17 @@ def main():
         )
         run("configure_shared_beta.py", "--config", calibrated, "--output", measured)
     with server("measure", work, measured, extra, args.startup_timeout) as (directory, client):
-        collect(work, directory, client, measured, lengths, tail, args.rank, args.repeats)
+        collect(
+            work,
+            directory,
+            client,
+            measured,
+            lengths,
+            tail,
+            args.rank,
+            args.repeats,
+            startup_timeout=args.startup_timeout,
+        )
     run(
         "configure_from_log.py",
         "--config",

@@ -76,18 +76,28 @@ def test_missing_attention_and_missing_recurrent_state_are_distinct(probe):
     assert set(r["groups"][0]["missing_full_pages"]) == set(range(4160, 5761, 320))
 
 
-@pytest.mark.parametrize(("repair_at_replay", "expected"), [(False, True), (True, False)])
-def test_probe_freezes_cold_evidence_before_reset(tmp_path, monkeypatch, probe, repair_at_replay, expected):
+@pytest.mark.parametrize(
+    ("repair_at_replay", "same_token", "missing_checkpoint"),
+    [(False, True, False), (True, True, False), (False, False, False), (False, True, True)],
+)
+def test_probe_freezes_cold_evidence_before_reset(
+    tmp_path, monkeypatch, probe, repair_at_replay, same_token, missing_checkpoint
+):
     report = tmp_path / "coverage.json"
     log = tmp_path / "vllm.log"
     log.touch()
     state = set()
-    pages = {0: {4: ["first"], 8: ["last"]}}
+    pages = {0: {4: ["first"], 8: ["last"]}, 1: {6: ["earlier"], 8: ["checkpoint"]}}
     layout = dict(
         runtime_limits=dict(max_num_batched_tokens=4, max_model_len=128),
-        groups=[dict(kind="full_attention", block_size=4, group_idx=0)],
+        groups=[
+            dict(kind="full_attention", block_size=2, group_idx=0),
+            dict(kind="mamba", block_size=2, group_idx=1),
+        ],
+        mamba_cache_mode="align",
+        store_checkpoint_split=dict(transfer_granularity=2, tail_tokens=1),
         prefix_caching_hash_algo="sha256",
-        cache_transfer_granularity=4,
+        cache_transfer_granularity=2,
         engine_epoch="abc",
         engine_state_event_source="local_block_pools",
     )
@@ -109,15 +119,22 @@ def test_probe_freezes_cold_evidence_before_reset(tmp_path, monkeypatch, probe, 
     def send(client, options, tokens, rank, directory, pid, name):
         if name == "cold":
             state.update(["first"] if repair_at_replay else ["first", "last"])
+            state.update(["earlier"] if missing_checkpoint else ["earlier", "checkpoint"])
             with log.open("a") as out:
                 for n in (4, 4, 1):
                     row = {"rank": 0, "request_id": "only", "scheduled_tokens": n}
                     print("KVCOMPASS_STORE_STEP", json.dumps(row), file=out)
         else:
-            assert json.loads(report.read_text())["after_cold"]["full_pages_complete"] is expected
+            assert json.loads(report.read_text())["after_cold"]["full_pages_complete"] is not repair_at_replay
             state.add("last")
         external = 0 if name == "cold" else 8
-        return dict(engine_request_id="only", local=0, external=external, cached=external)
+        return dict(
+            engine_request_id="only",
+            local=0,
+            external=external,
+            cached=external,
+            output_token_id=97 if name == "cold" or same_token else 98,
+        )
 
     monkeypatch.setattr(probe, "send_request", send)
     args = (
@@ -130,8 +147,9 @@ def test_probe_freezes_cold_evidence_before_reset(tmp_path, monkeypatch, probe, 
         0,
         9,
         0,
-        8,
+        6,
     )
+    expected = same_token and not repair_at_replay and not missing_checkpoint
     if expected:
         probe.probe(*args)
     else:
@@ -139,5 +157,18 @@ def test_probe_freezes_cold_evidence_before_reset(tmp_path, monkeypatch, probe, 
             probe.probe(*args)
     result = json.loads(report.read_text())
     assert result["passed"] is expected
+    assert result["first_token_match"] is same_token
+    assert result["required_common_checkpoint_depth"] == 8
     assert result["replay"]["external"] == 8
     assert len(result["cold_steps"]) == 3
+
+
+def test_streamed_completion_reads_only_generated_ids_even_for_empty_text(probe):
+    from probe_cache_locality import TokenIdObserver
+
+    observer = TokenIdObserver()
+    observer.feed(b'data: {"choices":[{"index":0,"text":"","prompt_token_ids":[1,2],"token_ids":[]}]}\n')
+    assert observer.token_ids == [] and observer.first_token_at is None
+    observer.feed(b'data: {"choices":[{"index":0,"text":"","token_ids":[0]}]}\n')
+    observer.feed(b'data: {"choices":[],"usage":{"prompt_tokens":2}}\ndata: [DONE]\n')
+    assert observer.token_ids == [0] and observer.first_token_at is not None and observer.saw_done

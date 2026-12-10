@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from .config import Config, strict_json
+from .engine_state import reported_contract_errors
 
 
 def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3, now=None):
@@ -20,6 +21,11 @@ def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3,
         healthy=status.get("last_error") is None,
         config=expected_config is None or status.get("config_sha256") == expected_config.fingerprint(),
     )
+    layout_errors = (
+        reported_contract_errors(status) if checks["fresh"] and checks["config"] and checks["mode"] else []
+    )
+    if layout_errors:
+        checks["layout_compatible"] = False
     if expected_mode == "active":
         checks["active_enabled"] = status.get("effective_active") is True
     if expected_config and expected_config.engine_state_enabled:
@@ -50,6 +56,7 @@ def assess(status, *, expected_mode="active", expected_config=None, max_age_s=3,
                 checks["same_api_epoch"] = False
     return dict(
         passed=all(checks.values()),
+        layout_errors=layout_errors,
         checks=checks,
         disabled_reasons=status.get("readiness", {}).get("disabled_reasons", []),
         last_error=status.get("last_error"),
@@ -74,7 +81,7 @@ def main():
             result = assess(status, expected_mode=args.mode, expected_config=cfg)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             result = dict(passed=False, error=type(exc).__name__ + ": " + str(exc))
-        if result["passed"] or time.monotonic() >= deadline:
+        if result["passed"] or result.get("layout_errors") or time.monotonic() >= deadline:
             print(json.dumps(result, indent=2))
             raise SystemExit(0 if result["passed"] else 1)
         time.sleep(0.2)

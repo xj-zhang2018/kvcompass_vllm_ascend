@@ -9,7 +9,14 @@ import msgpack
 import zmq
 import zmq.asyncio
 
-from .engine_state import MAX_MESSAGE, SCHEMA, contract_digest, validate_contract
+from .engine_state import (
+    MAX_MESSAGE,
+    SCHEMA,
+    LayoutContractMismatch,
+    contract_difference,
+    contract_digest,
+    validate_contract,
+)
 from .events import Discovery, Node, hash_id
 from .index import NONE, ExactIndex, token_bytes
 
@@ -113,14 +120,24 @@ class EngineStateSubscriber:
 
     def verify(self, response):
         contract = response["contract"]
-        validate_contract(contract, self.cfg)
         if response.get("contract_sha256") != contract_digest(contract):
             raise ValueError("layout contract digest differs")
-        if self.cfg.engine_contract is not None and contract != self.cfg.engine_contract:
-            raise ValueError("actual engine layout/weights differ from configured contract")
-        for state in self.discovery.ranks:
+        expected = self.cfg.engine_contract
+        if expected is not None and contract != expected:
+            raise LayoutContractMismatch(
+                f"rank {self.rank} differs from configured contract: "
+                f"{contract_difference(expected, contract)}"
+            )
+        try:
+            validate_contract(contract, self.cfg)
+        except ValueError as exc:
+            raise LayoutContractMismatch(f"rank {self.rank}: {exc}") from exc
+        for peer, state in enumerate(self.discovery.ranks):
             if state.layout_verified and getattr(state, "contract", contract) != contract:
-                raise ValueError("DP engines expose different actual layouts")
+                raise LayoutContractMismatch(
+                    f"ranks {peer} and {self.rank} expose different actual layouts: "
+                    f"{contract_difference(state.contract, contract)}"
+                )
         self.contract, self.epoch = contract, response["engine_epoch"]
 
     def bind(self, state):
@@ -152,7 +169,8 @@ class EngineStateSubscriber:
             raise ValueError("engine watermark not reached")
 
     async def restore(self):
-        self.discovery.clear_rank(self.rank, "engine_state_bootstrap")
+        if self.discovery.ranks[self.rank].error_kind != "contract_mismatch":
+            self.discovery.clear_rank(self.rank, "engine_state_bootstrap")
         hello = await self.client.call({"op": "hello"})
         self.verify(hello)
         snapshot = await self.client.call(dict(op="snapshot", epoch=self.epoch))
@@ -234,6 +252,15 @@ class EngineStateSubscriber:
                     else:
                         await self.poll()
                     await asyncio.sleep(self.cfg.engine_state_period_s)
+                except LayoutContractMismatch as exc:
+                    # restore() has already invalidated this rank. Keep its reason visible and retry
+                    # hello at a low rate so an EngineCore restart with a matching layout can recover.
+                    state = self.discovery.ranks[self.rank]
+                    if state.error != str(exc):
+                        LOG.error("KVCompass incompatible engine layout: %s", exc)
+                    state.error, state.error_kind = str(exc), "contract_mismatch"
+                    self.revision = -1
+                    await asyncio.sleep(5)
                 except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError, zmq.ZMQError) as exc:
                     self.discovery.clear_rank(self.rank, "engine_state_error")
                     self.discovery.ranks[self.rank].error = type(exc).__name__ + ": " + str(exc)

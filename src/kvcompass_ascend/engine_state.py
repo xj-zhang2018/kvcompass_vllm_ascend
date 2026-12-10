@@ -137,6 +137,11 @@ def layout_contract(layout):
         tensor_parallel_size=layout.get("tp_size"),
         **({"vllm_abi": layout["vllm_abi"]} if layout.get("vllm_abi") else {}),
         **({"engine_state_offload": True} if offload else {}),
+        **(
+            {"store_checkpoint_split": copy.deepcopy(layout["store_checkpoint_split"])}
+            if "store_checkpoint_split" in layout
+            else {}
+        ),
         **({"store_key_prefixes": copy.deepcopy(prefixes)} if "store_key_prefixes" in layout else {}),
         **(
             dict(
@@ -162,6 +167,49 @@ def contract_digest(contract):
     return hashlib.sha256(json.dumps(contract, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+class LayoutContractMismatch(ValueError):
+    """A live EngineCore contract cannot be used by this configuration."""
+
+
+def contract_difference(expected, actual):
+    """First mismatched field and scalar values, without dumping a large key directory."""
+    path = "contract"
+    missing = object()
+    while True:
+        if isinstance(expected, dict) and isinstance(actual, dict):
+            key = next(
+                k
+                for k in sorted(expected.keys() | actual.keys())
+                if expected.get(k, missing) != actual.get(k, missing)
+            )
+            path += "." + str(key)
+            expected, actual = expected.get(key, missing), actual.get(key, missing)
+        elif isinstance(expected, list) and isinstance(actual, list):
+            if len(expected) != len(actual):
+                return f"{path}.length: expected={len(expected)}, actual={len(actual)}"
+            i = next(i for i, (left, right) in enumerate(zip(expected, actual)) if left != right)
+            path += f"[{i}]"
+            expected, actual = expected[i], actual[i]
+        else:
+
+            def short(value):
+                if value is missing:
+                    return "<missing>"
+                if isinstance(value, (list, dict)):
+                    return f"<{type(value).__name__} length={len(value)}>"
+                return repr(value)[:128]
+
+            return f"{path}: expected={short(expected)}, actual={short(actual)}"
+
+
+def reported_contract_errors(status):
+    return [
+        row["state_error"]
+        for row in status.get("discovery", {}).get("ranks", [])
+        if row.get("state_error_kind") == "contract_mismatch" and row.get("state_error")
+    ]
+
+
 def validate_contract(contract, cfg):
     if isinstance(contract, dict) and contract.get("schema") == "engine-layout-v1":
         raise ValueError("engine-layout-v1 omits actual replacement settings; regenerate from rank layouts")
@@ -171,6 +219,19 @@ def validate_contract(contract, cfg):
         raise ValueError("engine_state_offload contract differs from configuration")
     if contract.get("ssd_enabled", False) is not cfg.ssd_enabled:
         raise ValueError("storage tier observer differs from configuration")
+    if "store_checkpoint_split" in contract:
+        split = contract["store_checkpoint_split"]
+        if (
+            not cfg.engine_state_offload
+            or not isinstance(split, dict)
+            or set(split) != {"transfer_granularity", "tail_tokens"}
+            or any(type(v) is not int or v <= 0 for v in split.values())
+            or (
+                cfg.ssd_enabled
+                and split["transfer_granularity"] != contract.get("cache_transfer_granularity")
+            )
+        ):
+            raise ValueError("invalid AscendStore Mamba checkpoint split contract")
     if cfg.ssd_enabled:
         granularity = contract.get("cache_transfer_granularity")
         if type(granularity) is not int or granularity <= 0:

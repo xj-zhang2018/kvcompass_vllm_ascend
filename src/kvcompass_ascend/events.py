@@ -63,6 +63,7 @@ class RankEvidence:
         self.engine_epoch = None
         self.coverage = "legacy-event-suffix"
         self.error = None
+        self.error_kind = None
         self.removals_since_compaction = 0
         self.compacted = False
         self.unresolved_after_compaction: set[str] = set()
@@ -137,7 +138,12 @@ class Discovery:
             # removals. Age alone is not evidence of tensor eviction. Reclaim an
             # inactive view, while capacity, disconnect and gap invalidations
             # continue to bound memory and fail closed independently.
-            if now - max(state.reset_at, state.last_sync) > self.cfg.metadata_ttl_s:
+            # A rejected contract already has no usable state. Retain the mismatch for operators
+            # until the subscriber verifies a matching EngineCore.
+            if (
+                state.error_kind != "contract_mismatch"
+                and now - max(state.reset_at, state.last_sync) > self.cfg.metadata_ttl_s
+            ):
                 self.clear_rank(rank, "metadata_ttl_clear")
 
     def apply(self, rank: int, event: dict) -> None:
@@ -574,6 +580,7 @@ class Discovery:
                     "engine_epoch": s.engine_epoch,
                     "coverage": s.coverage,
                     "state_error": s.error,
+                    "state_error_kind": s.error_kind,
                     **self.explain_rank(r),
                 }
                 for r, s in enumerate(self.ranks)

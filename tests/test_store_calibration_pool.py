@@ -218,7 +218,10 @@ def test_seed_writes_only_verified_cold_prompt_keys(helper, monkeypatch, tmp_pat
         "single_cold",
     ],
 )
-def test_hybrid_multichunk_seed_proves_prefix_checkpoint_and_guard(helper, monkeypatch, tmp_path, fault):
+@pytest.mark.parametrize("mtp_tail", [None, 2])
+def test_hybrid_multichunk_seed_proves_prefix_checkpoint_and_guard(
+    helper, monkeypatch, tmp_path, fault, mtp_tail
+):
     hit, guard = 5120, 640
     tokens = list(range(hit + guard + 1))
     depths = list(range(320, len(tokens), 320))
@@ -231,6 +234,9 @@ def test_hybrid_multichunk_seed_proves_prefix_checkpoint_and_guard(helper, monke
         ],
         store_key_prefixes={str(g): [key(hashes[320], group=g)[:-64]] for g in [0, 1]},
     )
+    if mtp_tail is not None:
+        contract["store_checkpoint_split"] = dict(transfer_granularity=guard, tail_tokens=mtp_tail)
+    cold_length = hit + (mtp_tail or 1)
     cfg = NS(
         workers=2,
         served_model="test",
@@ -254,7 +260,7 @@ def test_hybrid_multichunk_seed_proves_prefix_checkpoint_and_guard(helper, monke
                 # The last complete Full page is submitted much later than its peers.
                 if depth != hit + guard:
                     listed.add(key(hashes[depth]))
-        if len(prompt) == hit + 1 and fault != "missing_checkpoint":
+        if len(prompt) == cold_length and fault != "missing_checkpoint":
             listed.add(key(hashes[hit], group=1))
         if len(prompt) == len(tokens):
             listed.add(key(hashes[hit + guard], group=1))
@@ -305,15 +311,15 @@ def test_hybrid_multichunk_seed_proves_prefix_checkpoint_and_guard(helper, monke
             helper.seed(args, pool)
         assert not args.manifest.exists()
         if fault in ("cold_overlap", "lost_full_suffix"):
-            assert calls == [5121]
+            assert calls == [cold_length]
         if fault in ("single_cold", "missing_checkpoint"):
-            phase = "seed" if fault == "single_cold" else "lookahead"
+            phase = "seed" if fault == "single_cold" else ("prefix" if mtp_tail else "lookahead")
             report = json.loads(args.manifest.with_suffix(f".{phase}.coverage.json").read_text())
             assert all(row["readable"] == 1 for row in report["groups"][0]["depths"])
             assert report["groups"][1]["depths"][0] == dict(tokens=hit, expected=1, listed=0, readable=0)
         return
     helper.seed(args, pool)
-    assert calls == [5121, 5761] and clock[0] >= 8
+    assert calls == [cold_length, 5761] and clock[0] >= 8
     manifest = json.loads(args.manifest.read_text())
     assert key(hashes[hit], group=1) in manifest["keys"]
     assert set(manifest["tail_keys"]) == {
@@ -321,6 +327,39 @@ def test_hybrid_multichunk_seed_proves_prefix_checkpoint_and_guard(helper, monke
         key(hashes[hit + guard]),
         key(hashes[hit + guard], group=1),
     }
+
+
+@pytest.mark.parametrize(
+    ("hit", "tail", "length", "error"),
+    [
+        (5120, 2, 5121, "at least 2 trailing prompt tokens"),
+        (4800, 2, 5761, "align to the store transfer granularity"),
+        (5120, 641, 6401, "exceeds transfer granularity"),
+    ],
+)
+def test_cold_seed_rejects_unreachable_checkpoint_before_touching_pool(
+    helper, monkeypatch, tmp_path, hit, tail, length, error
+):
+    cfg = NS(
+        workers=1,
+        engine_contract=dict(
+            groups=[dict(group_idx=0, kind="mamba", block_size=640)],
+            store_checkpoint_split=dict(transfer_granularity=640, tail_tokens=tail),
+        ),
+    )
+    monkeypatch.setattr(helper.Config, "load", lambda _: cfg)
+    path = tmp_path / "tokens.json"
+    path.write_text(json.dumps(list(range(length))))
+    args = NS(
+        manifest=tmp_path / "keys.json",
+        prompt_tokens=path,
+        hit_tokens=hit,
+        config="",
+        rank=0,
+        single_cold=False,
+    )
+    with pytest.raises(ValueError, match=error):
+        helper.seed(args, pool=None)
 
 
 def test_store_key_layout_survives_snapshot_serialization():
