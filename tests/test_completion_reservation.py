@@ -25,6 +25,7 @@ def script(name):
 
 
 def test_existing_controls_keep_their_default_semantics_and_canonical_fingerprint(cfg):
+    cfg.upstream = "http://127.0.0.1:2411"  # Original deployment used to pin this digest.
     original = asdict(cfg)
     original.pop("prefill_reservation_release")
     original.pop("affinity_native_pressure_guard")

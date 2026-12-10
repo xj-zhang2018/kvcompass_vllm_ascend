@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from conftest import store
+from conftest import remove, store
 from test_discovery import metrics
 
 from kvcompass_ascend.active import PhaseReservations, affinity_admission
@@ -105,7 +105,9 @@ def test_eagle_hbm_requires_matching_full_block_after_endpoint(discovery, cfg):
     cfg.cuts = [2, 4]  # The lookahead at depth 6 is outside the fixed-cut table.
     state = discovery.ranks[0]
     state.contract = dict(
-        eagle_full_group_ids=[0], groups=[dict(group_idx=0, block_size=2)], cache_transfer_granularity=2,
+        eagle_full_group_ids=[0],
+        groups=[dict(group_idx=0, block_size=2)],
+        cache_transfer_granularity=2,
         geometry={"hit_alignment_tokens": 2},
     )
     router = RouterPolicy(cfg, discovery)
@@ -135,3 +137,74 @@ def test_eagle_hbm_only_can_drop_to_cold(discovery, cfg):
     discovery.apply(0, store(hashes=(10,), tokens=(1, 2)))
     discovery.heartbeat(0)
     assert RouterPolicy(cfg, discovery).lookup([1, 2, 3]) == ([0, 0], [0, 0])
+
+
+def test_modern_store_accepts_only_suffixes_reachable_from_the_common_local_hit(discovery, cfg):
+    enable_tiers(cfg)
+    cfg.cuts = [2, 4, 6]
+    state = discovery.ranks[0]
+    state.contract = dict(store_hbm_prefix_alignment=2, cache_transfer_granularity=2)
+    tokens = [1, 2, 3, 4, 5, 6, 7]
+    discovery.heartbeat(0)
+    router = RouterPolicy(cfg, discovery)
+    router.update_metrics(metrics())
+    # Only the first two tokens live in HBM. All groups must agree before
+    # the external lookup treats those local hashes as present.
+    for group in (0, 1):
+        discovery.apply(0, store(hashes=(10,), tokens=tokens[:2], group=group))
+    discovery.apply(0, store(hashes=(20,), parent=10, tokens=tokens[2:4], medium="CPU"))
+    discovery.apply(0, store(hashes=(30,), parent=20, tokens=tokens[4:6], medium="SSD"))
+    discovery.apply(0, store(hashes=(30,), parent=20, tokens=tokens[4:6], medium="CPU", group=1))
+    assert router.decide(tokens).tier_tokens[0] == (2, 2, 2)
+    discovery.apply(0, remove([10], group=1))
+    assert router.decide(tokens).matches[0] == 0
+    discovery.apply(0, store(hashes=(10,), tokens=tokens[:2], group=1))
+    # At scheduler alignment 4 the sub-block local hit cannot fill the external root.
+    state.contract["store_hbm_prefix_alignment"] = 4
+    assert router.decide(tokens).tier_tokens[0] == (2, 0, 0)
+    discovery.apply(0, store(hashes=(10,), tokens=tokens[:2], medium="SSD"))
+    assert router.decide(tokens).tier_tokens[0] == (0, 2, 4)
+
+
+def test_modern_eagle_peeks_one_hash_unit_in_fine_grained_mode(discovery, cfg):
+    enable_tiers(cfg)
+    cfg.group_modes = {0: "full"}
+    cfg.cuts = [2]
+    state = discovery.ranks[0]
+    state.contract = dict(
+        eagle_full_group_ids=[0],
+        groups=[dict(group_idx=0, block_size=4)],
+        cache_transfer_granularity=4,
+        store_hbm_prefix_alignment=4,
+        geometry={"hit_alignment_tokens": 2},
+    )
+    discovery.apply(0, store(hashes=(10,), tokens=(1, 2)))
+    discovery.apply(0, store(hashes=(20,), tokens=(1, 2, 3, 4), size=4))
+    discovery.heartbeat(0)
+    router = RouterPolicy(cfg, discovery)
+    assert router.lookup([1, 2, 3, 4, 5])[0][0] == 2
+    assert router.lookup([1, 2, 3, 4])[0][0] == 0
+
+
+def test_exact_modern_external_hit_obeys_final_logit_and_mtp_limits(discovery, cfg):
+    enable_tiers(cfg)
+    cfg.cuts = [4, 8]
+    state = discovery.ranks[0]
+    state.contract = dict(
+        store_use_eagle=False,
+        store_hbm_prefix_alignment=4,
+        cache_transfer_granularity=4,
+        groups=[dict(group_idx=0, block_size=2), dict(group_idx=1, block_size=4)],
+    )
+    tokens = list(range(1, 9))
+    discovery.apply(0, store(hashes=(10, 20, 30, 40), tokens=tokens, medium="CPU"))
+    # Each checkpoint descriptor is one hash unit; its actual state page spans four tokens.
+    for h, parent, pair in [(20, 10, tokens[2:4]), (40, 30, tokens[6:8])]:
+        discovery.apply(0, store(hashes=(h,), tokens=pair, parent=parent, group=1, medium="SSD"))
+    discovery.heartbeat(0)
+    router = RouterPolicy(cfg, discovery)
+    router.update_metrics(metrics())
+    assert router.decide(tokens).tier_tokens[0] == (0, 4, 3)  # Exact external N returns N-1.
+    state.contract["store_use_eagle"] = True
+    assert router.decide(tokens).tier_tokens[0] == (0, 0, 4)  # MTP drops the final LCM page.
+    assert router.decide(tokens + [9]).tier_tokens[0] == (0, 4, 4)  # Interior boundary remains usable.

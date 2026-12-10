@@ -55,7 +55,7 @@ def split_stored_event(event, block_ends, chain_hashes, tokens, hash_unit, check
     return runs
 
 
-def install_pool_event_adapter(pool, checkpoint_groups, *, api=None):
+def install_pool_event_adapter(pool, checkpoint_groups, *, full_groups=(), api=None):
     """Install once after scheduler construction, before any requests execute.
 
     ``api`` is injectable only for protocol regression tests without torch/NPU.
@@ -67,7 +67,9 @@ def install_pool_event_adapter(pool, checkpoint_groups, *, api=None):
 
     original = pool.cache_full_blocks
     original_reuse = getattr(pool, "emit_cached_block_events", None)
+    original_partial = getattr(pool, "cache_partial_block", None)
     checkpoint_groups = set(checkpoint_groups)
+    full_groups = set(full_groups)
     pool._kvcompass_event_adapter_errors = 0
 
     def failure():
@@ -146,6 +148,14 @@ def install_pool_event_adapter(pool, checkpoint_groups, *, api=None):
     @wraps(original_reuse)
     def emit_cached_block_events(request, num_cached_blocks, block_size, kv_cache_group_id):
         if kv_cache_group_id not in checkpoint_groups:
+            if kv_cache_group_id in full_groups and num_cached_blocks and block_size > pool.hash_block_size:
+                # 0.30 rounds a partial local hit up to a physical page when reporting reuse.
+                # Only the last page can be partial. Its fine-grained key was published on admission.
+                last = num_cached_blocks * block_size // pool.hash_block_size - 1
+                if last >= len(request.block_hashes) or not pool.get_cached_block(
+                    request.block_hashes[last], [kv_cache_group_id]
+                ):
+                    num_cached_blocks -= 1
             return original_reuse(request, num_cached_blocks, block_size, kv_cache_group_id)
         if not pool.enable_kv_cache_events or not num_cached_blocks:
             return
@@ -181,5 +191,45 @@ def install_pool_event_adapter(pool, checkpoint_groups, *, api=None):
     pool.cache_full_blocks = cache_full_blocks
     if original_reuse is not None:
         pool.emit_cached_block_events = emit_cached_block_events
+    if original_partial is not None and full_groups:
+
+        @wraps(original_partial)
+        def cache_partial_block(request, block, num_tokens, kv_cache_group_id, block_size, *args, **kwargs):
+            before = len(pool.kv_event_queue)
+            result = original_partial(
+                request, block, num_tokens, kv_cache_group_id, block_size, *args, **kwargs
+            )
+            if kv_cache_group_id not in full_groups or len(pool.kv_event_queue) == before:
+                return result
+            # A Full Attention partial entry covers the tail from the previous physical page.
+            # Its hash-unit predecessor inside the page need not itself have a cache entry.
+            try:
+                from msgspec.structs import replace
+
+                start = (num_tokens - 1) // block_size * block_size
+                parent = (
+                    api.maybe_convert_block_hash(request.block_hashes[start // pool.hash_block_size - 1])
+                    if start
+                    else None
+                )
+                for index in range(before, len(pool.kv_event_queue)):
+                    event = pool.kv_event_queue[index]
+                    if isinstance(event, api.BlockStored):
+                        extras, _ = api.generate_block_hash_extra_keys(
+                            request, start, num_tokens, -1 if start else 0
+                        )
+                        pool.kv_event_queue[index] = replace(
+                            event,
+                            parent_block_hash=parent,
+                            token_ids=request.all_token_ids[start:num_tokens],
+                            block_size=num_tokens - start,
+                            extra_keys=[extras],
+                        )
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                del pool.kv_event_queue[before:]
+                failure()
+            return result
+
+        pool.cache_partial_block = cache_partial_block
     pool._kvcompass_event_adapter_installed = True
     LOG.info("KVCOMPASS_EVENT_ADAPTER installed checkpoint_groups=%s", sorted(checkpoint_groups))

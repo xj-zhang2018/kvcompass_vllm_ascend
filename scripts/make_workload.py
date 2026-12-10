@@ -11,7 +11,7 @@ import httpx
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tokenize-url", default="http://127.0.0.1:2411")
+    parser.add_argument("--tokenize-url", default="http://127.0.0.1:8811")
     parser.add_argument("--model", default="qwen3.8")
     parser.add_argument("--requests", type=int, default=1000)
     parser.add_argument("--families", type=int, default=32)

@@ -151,7 +151,9 @@ class RouterPolicy:
         if not self.cfg.affinity_enabled:
             return matches, tiers
         # A generation request needs the final prompt position to produce logits.
-        cuts = self.discovery.query_cuts(len(tokens))
+        # On an exact aligned hit the modern store can return N-1 even when its
+        # only reusable checkpoint is at N. Local HBM lookup stays capped at N-1.
+        cuts = self.discovery.query_cuts(len(tokens) + int(self.cfg.ssd_enabled))
         # Native HBM lookup with EAGLE drops the terminal Full Attention
         # block. The store coordinator explicitly disables that drop. Hash
         # the extra prompt positions once so we can price the two separately.
@@ -161,20 +163,30 @@ class RouterPolicy:
             for state in self.discovery.ranks:
                 contract = getattr(state, "contract", {})
                 flagged = contract.get("eagle_full_group_ids", ())
-                lookahead.append([
-                    (g["group_idx"], g["block_size"]) for g in contract.get("groups", ())
-                    if g["group_idx"] in flagged
-                ])
+                alignment = contract.get("geometry", {}).get("hit_alignment_tokens")
+                lookahead.append(
+                    [
+                        (
+                            g["group_idx"],
+                            min(g["block_size"], alignment or g["block_size"])
+                            if "store_hbm_prefix_alignment" in contract
+                            else g["block_size"],
+                        )
+                        for g in contract.get("groups", ())
+                        if g["group_idx"] in flagged
+                    ]
+                )
             sizes = {size for groups in lookahead for _, size in groups}
             if sizes:
-                query_lengths = sorted(set(cuts) | {
-                    cut + size for cut in cuts for size in sizes if cut + size < len(tokens)
-                })
+                query_lengths = sorted(
+                    set(cuts) | {cut + size for cut in cuts for size in sizes if cut + size < len(tokens)}
+                )
         keys = prefix_keys(
             tokens, query_lengths, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids
         )
         hashed = time.perf_counter_ns() if started else 0
-        local_prefixes = [0] * self.cfg.workers if tier_tokens is not None else None
+        local_prefixes = [0] * self.cfg.workers if self.cfg.ssd_enabled else None
+        matched_keys = [None] * self.cfg.workers if tier_tokens is not None else None
         max_tier = SSD if self.cfg.ssd_enabled else DRAM
         for cut in cuts:
             key = keys[cut]
@@ -182,7 +194,18 @@ class RouterPolicy:
             for r in range(self.cfg.workers):
                 tier = (packed >> (2 * r)) & 3
                 if HBM <= tier <= max_tier and self.discovery.fresh(r):
-                    if tier == HBM and self.cfg.ssd_enabled:
+                    usable = cut
+                    if cut == len(tokens):
+                        contract = getattr(self.discovery.ranks[r], "contract", {})
+                        if contract.get("store_use_eagle") is not False:
+                            # The 0.30 EAGLE connector drops a complete final LCM
+                            # page. Only separately verified interior cuts are used.
+                            continue
+                        usable = cut - 1
+                        if usable <= matches[r]:
+                            continue
+                        tier = NONE  # An exact local HBM hit at N is never queried.
+                    elif tier == HBM and self.cfg.ssd_enabled:
                         state = self.discovery.ranks[r]
                         geometry = getattr(state, "contract", {}).get("geometry", {})
                         alignment = geometry.get("hit_alignment_tokens", 1)
@@ -190,20 +213,28 @@ class RouterPolicy:
                             HBM not in state.evidence.get((group, keys.get(cut + size)), {}).values()
                             for group, size in lookahead[r]
                         ):
-                            tier = self.discovery.external_tier(r, key)
-                            if tier == NONE:
-                                continue
+                            tier = NONE
+                    if self.cfg.ssd_enabled and tier != HBM:
+                        tier = self.discovery.external_tier(r, key, local_prefixes[r])
+                        if tier == NONE:
+                            continue
                     # Each published cut already validates its complete attention chain
                     # and checkpoint endpoint. Sparse Mamba checkpoints need not exist
                     # at all shallower cuts.
-                    matches[r], tiers[r] = cut, tier
+                    matches[r], tiers[r] = usable, tier
+                    if matched_keys is not None:
+                        matched_keys[r] = key
                     if local_prefixes is not None and tier == HBM:
                         local_prefixes[r] = cut
         if tier_tokens is not None:
             for r, cut in enumerate(matches):
                 if cut:
                     counts = self.discovery.tier_tokens(
-                        r, keys[cut], local_prefixes[r], from_external=tiers[r] != HBM
+                        r,
+                        matched_keys[r],
+                        local_prefixes[r],
+                        from_external=tiers[r] != HBM,
+                        usable_tokens=cut,
                     )
                     if counts is None or sum(counts) != cut:
                         raise ValueError("published tier evidence differs from the matched prefix")

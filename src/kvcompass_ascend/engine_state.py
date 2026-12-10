@@ -39,6 +39,12 @@ def layout_contract(layout):
     granularity = layout.get("cache_transfer_granularity")
     if tiers and (type(granularity) is not int or granularity <= 0):
         raise ValueError("tier observer requires native cache transfer granularity")
+    if "store_hbm_prefix_alignment" in layout and (
+        type(layout["store_hbm_prefix_alignment"]) is not int
+        or layout["store_hbm_prefix_alignment"] <= 0
+        or type(layout.get("store_use_eagle")) is not bool
+    ):
+        raise ValueError("invalid AscendStore HBM alignment or EAGLE setting")
     groups = []
     seen = set()
     for group in layout["groups"]:
@@ -70,6 +76,18 @@ def layout_contract(layout):
                 )
             }
         )
+    if "store_key_prefixes" in layout:
+        prefixes = layout["store_key_prefixes"]
+        if not offload or not isinstance(prefixes, dict) or set(prefixes) != {str(g) for g in seen}:
+            raise ValueError("calibration requires every physical group in the store key contract")
+        for keys in prefixes.values():
+            if (
+                not isinstance(keys, list)
+                or not keys
+                or not all(isinstance(k, str) and k.endswith("@") for k in keys)
+                or len(keys) != len(set(keys))
+            ):
+                raise ValueError("invalid physical shard prefixes in store key contract")
     if tiers:
         eagle_ids = layout.get("eagle_full_group_ids")
         full_ids = {g["group_idx"] for g in groups if g["kind"] == "full_attention"}
@@ -119,11 +137,20 @@ def layout_contract(layout):
         tensor_parallel_size=layout.get("tp_size"),
         **({"vllm_abi": layout["vllm_abi"]} if layout.get("vllm_abi") else {}),
         **({"engine_state_offload": True} if offload else {}),
+        **({"store_key_prefixes": copy.deepcopy(prefixes)} if "store_key_prefixes" in layout else {}),
         **(
             dict(
                 ssd_enabled=True,
                 cache_transfer_granularity=granularity,
                 eagle_full_group_ids=sorted(set(eagle_ids)),
+                **(
+                    {
+                        "store_hbm_prefix_alignment": layout["store_hbm_prefix_alignment"],
+                        "store_use_eagle": layout["store_use_eagle"],
+                    }
+                    if "store_hbm_prefix_alignment" in layout
+                    else {}
+                ),
             )
             if tiers
             else {}
@@ -148,6 +175,11 @@ def validate_contract(contract, cfg):
         granularity = contract.get("cache_transfer_granularity")
         if type(granularity) is not int or granularity <= 0:
             raise ValueError("tier observer contract lacks native transfer granularity")
+        alignment = contract.get("store_hbm_prefix_alignment", 1)
+        if type(alignment) is not int or alignment <= 0:
+            raise ValueError("invalid scheduler alignment for local hits passed to AscendStore")
+        if "store_hbm_prefix_alignment" in contract and type(contract.get("store_use_eagle")) is not bool:
+            raise ValueError("invalid AscendStore EAGLE setting")
     validate_replacement(contract.get("replacement"))
     modes = {}
     for group in contract.get("groups", []):

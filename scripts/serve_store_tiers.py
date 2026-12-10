@@ -1,0 +1,129 @@
+"""Launch vLLM-Ascend 0.30 with AscendStore on HTTP 8811, from first calibration to active routing."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from kvcompass_ascend.config import Config
+
+
+def launch(phase, path, run):
+    env = dict(os.environ)
+    cfg = Config.load(path) if path else Config()
+    if phase != "bootstrap":
+        if not path or not cfg.affinity_enabled or not cfg.engine_state_offload:
+            raise ValueError("supply the configuration from the current model's offload calibration")
+        if cfg.ssd_enabled != (phase == "active") or cfg.upstream.rstrip("/") != "http://127.0.0.1:8811":
+            raise ValueError("phase, storage tier flags and inference URL must match the configuration")
+        if cfg.engine_contract is None:
+            raise ValueError("use the configuration bound to the observed EngineCore layouts")
+    dp = int(env.get("DP_SIZE", cfg.workers))
+    contract_tp = (cfg.engine_contract or {}).get("tensor_parallel_size")
+    tp = int(env.get("TP_SIZE", contract_tp or 2))
+    if path and (dp != cfg.workers or (contract_tp and tp != contract_tp)):
+        raise ValueError("parallel topology differs from the bound configuration")
+    # AscendStore uses the requested directory basename as part of its key namespace.
+    model = Path(os.path.abspath(env["MODEL_PATH"]))
+    if not model.is_dir():
+        raise ValueError(f"model directory not found: {model}")
+    for name in ("MMC_LOCAL_CONFIG_PATH", "MMC_META_CONFIG_PATH"):
+        env[name] = str(Path(env[name]).resolve(strict=True))
+    transfer = json.loads(env.get("KV_TRANSFER_CONFIG") or "{}")
+    transfer.update(kv_connector="AscendStoreConnector", kv_role="kv_both")
+    extra = transfer.setdefault("kv_connector_extra_config", {})
+    extra.update(backend="memcache", load_async=True, use_layerwise=False)
+    extra.setdefault("lookup_rpc_port", "0")
+    mode = "off" if phase == "bootstrap" else "active"
+    alias = env.get("SERVED_MODEL_NAME", cfg.served_model)
+    if path and alias != cfg.served_model:
+        raise ValueError("SERVED_MODEL_NAME differs from the calibrated configuration")
+    run = Path(run).resolve()
+    run.mkdir(parents=True, exist_ok=True)
+    env.update(
+        MODEL_PATH=str(model),
+        SERVED_MODEL_NAME=alias,
+        DP_SIZE=str(dp),
+        TP_SIZE=str(tp),
+        DEVICE_IDS=env.get("DEVICE_IDS")
+        or env.get("ASCEND_RT_VISIBLE_DEVICES")
+        or ",".join(map(str, range(dp * tp))),
+        KVCOMPASS_API_HOST="0.0.0.0" if phase == "active" else "127.0.0.1",
+        VLLM_SERVER_DEV_MODE="1" if phase == "measure" else "0",
+        KVCOMPASS_OBSERVE_EVENTS="1",
+        KVCOMPASS_ENGINE_STATE_ENABLED="1",
+        KVCOMPASS_ENGINE_STATE_OFFLOAD="1",
+        KVCOMPASS_CALIBRATION_KEYS="1",
+        KVCOMPASS_ENGINE_STATE_BASE_PORT=str(cfg.engine_state_base_port),
+        KVCOMPASS_SSD_ENABLED="0" if phase == "measure" else "1",
+        KVCOMPASS_ACTIVE_PASSTHROUGH="1" if phase == "measure" else "0",
+        KVCOMPASS_CACHE_REPLACEMENT="native",
+        KVCOMPASS_HYBRID_RETENTION="observe",
+        KVCOMPASS_PREFIX_LEARNING="off",
+        KVCOMPASS_PREFIX_LEARNING_ALIGNMENT="0",
+        KVCOMPASS_PREFIX_AUDIT_ALIGNMENT="0",
+        KVCOMPASS_INPROCESS_MODE=mode,
+        KVCOMPASS_INPROCESS_LOG=str(run / "journal.jsonl"),
+        KVCOMPASS_INPROCESS_STATUS=str(run / "status.json"),
+        KVCOMPASS_ACTIVE_DISABLE_FILE=str(run / "active.disable"),
+        KVCOMPASS_RECOVERY_REQUEST_FILE=str(run / "recovery"),
+        VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES="0",
+        KV_TRANSFER_CONFIG=json.dumps(transfer),
+        KVCOMPASS_KV_EVENTS_CONFIG=json.dumps(
+            dict(
+                enable_kv_cache_events=True,
+                publisher="zmq",
+                endpoint=f"tcp://*:{cfg.event_base_port}",
+                replay_endpoint=f"tcp://*:{cfg.replay_base_port}",
+                topic=cfg.topic,
+                buffer_steps=10000,
+            )
+        ),
+    )
+    if path:
+        env["KVCOMPASS_INPROCESS_CONFIG"] = str(Path(path).resolve())
+    if mode == "active" and "VLLM_PLUGINS" in env:
+        plugins = list(filter(None, env["VLLM_PLUGINS"].split(",")))
+        if "kvcompass_inprocess" not in plugins:
+            env["VLLM_PLUGINS"] = ",".join([*plugins, "kvcompass_inprocess"])
+    return env
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("bootstrap", "measure", "active"))
+    parser.add_argument("--config")
+    parser.add_argument("--run", required=True)
+    args, extra = parser.parse_known_args()
+    if extra and extra[0] != "--":
+        parser.error("pass additional vllm arguments after --")
+    if args.phase == "bootstrap" and args.config:
+        parser.error("bootstrap discovers the layout without a router config")
+    env = launch(args.phase, args.config, args.run)
+    hash_algo = env.get("PREFIX_CACHING_HASH_ALGO", "sha256")
+    if hash_algo not in ("sha256", "sha256_cbor"):
+        parser.error("tier discovery requires sha256 or sha256_cbor")
+    reserved = {
+        "--host",
+        "--port",
+        "--kv-transfer-config",
+        "--kv-events-config",
+        "--scheduler-cls",
+        "--prefix-caching-hash-algo",
+        "--served-model-name",
+        "--data-parallel-size",
+        "--data-parallel-size-local",
+        "--tensor-parallel-size",
+        "--api-server-count",
+        "--device-ids",
+    }
+    if any(arg.split("=", 1)[0] in reserved for arg in extra[1:]):
+        parser.error(
+            "configure the inference endpoint, topology and KV connector through the launch settings"
+        )
+    backend = Path(__file__).with_name("serve_backend.sh")
+    os.execvpe("bash", ["bash", str(backend), "--prefix-caching-hash-algo", hash_algo, *extra[1:]], env)
+
+
+if __name__ == "__main__":
+    main()

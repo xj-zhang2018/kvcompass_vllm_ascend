@@ -161,7 +161,7 @@ case "$EXECUTION_MODE" in
     *) echo "EXECUTION_MODE must be graph or eager" >&2; exit 1 ;;
 esac
 cmd=(vllm serve "$MODEL_PATH"
-    --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 2411
+    --served-model-name "$SERVED_MODEL_NAME" --host "${KVCOMPASS_API_HOST:-0.0.0.0}" --port 8811
     --api-server-count 1 --distributed-executor-backend mp
     --data-parallel-size "$DP_SIZE" --data-parallel-size-local "$DP_SIZE" --tensor-parallel-size "$TP_SIZE"
     --max-model-len "$MAX_MODEL_LEN"
@@ -197,8 +197,9 @@ if [[ -n "${QUANTIZATION:-}" ]]; then
     cmd+=(--quantization "$QUANTIZATION")
 fi
 if [[ "$KVCOMPASS_OBSERVE_EVENTS" == 1 ]]; then
+    default_events='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:6557","topic":"kvcompass","buffer_steps":10000}'
     cmd+=(--scheduler-cls kvcompass_ascend.diagnostics.InspectAsyncScheduler
-        --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:6557","topic":"kvcompass","buffer_steps":10000}')
+        --kv-events-config "${KVCOMPASS_KV_EVENTS_CONFIG:-$default_events}")
 fi
 if [[ -n "${KVCOMPASS_NPU_PROFILE_DIR:-}" ]]; then
     [[ "$help_text" == *"--profiler-config"* ]] || {
@@ -209,4 +210,10 @@ if [[ -n "${KVCOMPASS_NPU_PROFILE_DIR:-}" ]]; then
     cmd+=(--profiler-config "$profiler_config")
 fi
 # Foreground by design: launch under the user's existing supervisor/nohup.
-exec "${cmd[@]}"
+if [[ -n "${KV_TRANSFER_CONFIG:-}" ]]; then
+    cmd+=(--kv-transfer-config "$KV_TRANSFER_CONFIG")
+fi
+if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    cmd+=(--speculative-config "$SPECULATIVE_CONFIG")
+fi
+exec "${cmd[@]}" "$@"

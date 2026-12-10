@@ -1,4 +1,5 @@
 import hashlib
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -11,11 +12,11 @@ from kvcompass_ascend.store_tiers import (
     _key_batches,
     _readable_media,
     connector_keys,
-    observe_checkpoint_hashes,
+    store_key_prefixes,
 )
 
 
-def test_actual_memcache_v12_readable_blob_contract():
+def test_memcache_v13_readable_blob_contract():
     def row(key, *blobs):
         return dict(
             key=key,
@@ -92,35 +93,85 @@ def test_observer_transitions_clear_recovery_and_capacity():
     assert not observer.fresh()
 
 
-def test_grouped_native_hash_to_store_key_and_tp_state_shards():
-    base = [hashlib.sha256(bytes([i])).digest() for i in (1, 2)]
+def test_v030_terminal_hash_and_physical_tp_pp_keys():
+    # Stand-ins for the AscendStore 0.30 metadata serialization API.
+    class KeyMetadata:
+        def __init__(self, model, head, dcp, pp, *, kv_cache_group_id, cache_family):
+            self.fields = model, dcp, head, pp, kv_cache_group_id, cache_family
 
-    def grouped(hashes, size, unit):
-        assert list(hashes) == base and (size, unit) == (32, 16)
-        return [b"store-key"]
+    class PoolKey:
+        def __init__(self, key_metadata, chunk_hash):
+            self.key_metadata, self.chunk_hash = key_metadata, chunk_hash
 
-    class Pool:
-        put_step, tp_size = 2, 4
+        def to_string(self):
+            model, dcp, head, pp, group, family = self.key_metadata.fields
+            ranks = f"{model}@dcp:{dcp}@head_or_tp_rank:{head}@pp_rank:{pp}"
+            return f"{ranks}@group:{group}@cache_role:kv@cache_family:{family}@{self.chunk_hash}"
 
-        def _generate_store_query_keys(self, hashes, kv_cache_group_id):
-            assert hashes == [b"store-key"] and kv_cache_group_id == 1
-            return [[f"m@head_or_tp_rank:{i}@g:1" for i in range(2)]]
+    metadata = SimpleNamespace(
+        KeyMetadata=KeyMetadata, PoolKey=PoolKey, get_group_cache_family=lambda families, g: families[g]
+    )
+    pool = SimpleNamespace(
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(model="/weights/model/")),
+        tp_size=4,
+        pp_size=2,
+        put_step=2,
+        kv_cache_group_families=["default", "default"],
+    )
+    groups = {0: dict(kind="full_attention", block_size=32), 1: dict(kind="mamba", block_size=64)}
+    prefixes = store_key_prefixes(pool, groups, metadata)
+    fine = [hashlib.sha256(bytes([i])).digest() for i in range(4)]
+    for group, raw, heads in [(0, fine[1], 2), (1, fine[3], 4)]:
+        assert connector_keys(prefixes, dict(group=group, hash=raw)) == [
+            f"model@dcp:0@head_or_tp_rank:{head}@pp_rank:{pp}@group:{group}@cache_role:kv@cache_family:default@"
+            f"{raw.hex()}"
+            for head in range(heads)
+            for pp in range(2)
+        ]
+    assert connector_keys(prefixes, dict(group=1, hash=b"".join(fine))) == []
+    assert connector_keys(prefixes, dict(group=0, hash=17)) == []
 
-    def replace(key, field, rank):
-        return key.replace(f"@{field}:0@", f"@{field}:{rank}@")
 
-    args = Pool(), {1: dict(kind="mamba", block_size=32)}, 16, grouped, replace
-    keys = connector_keys(*args, dict(hash=b"".join(base), group=1))
-    assert keys == [f"m@head_or_tp_rank:{i}@g:1" for i in range(4)]
-    assert connector_keys(*args, dict(hash=base[-1], group=1)) == []
+def test_install_uses_030_scheduler_and_metadata_module(monkeypatch):
+    from kvcompass_ascend import store_tiers
 
-    pool = args[0]
-    pool.get_num_new_matched_tokens = lambda request, computed: (7, True)
-    checkpoints = observe_checkpoint_hashes(pool, args[1], 16, 10)
-    req = SimpleNamespace(block_hashes=base, prompt_token_ids=[0] * 32)
-    assert pool.get_num_new_matched_tokens(req, 0) == (7, True)
-    assert connector_keys(*args, dict(hash=base[-1], group=1), checkpoints) == keys
-    assert connector_keys(*args, dict(hash=base[0], group=1), checkpoints) == []
+    package = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
+    monkeypatch.setitem(
+        sys.modules, "vllm", SimpleNamespace(envs=SimpleNamespace(VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=False))
+    )
+    monkeypatch.setitem(sys.modules, package, SimpleNamespace(metadata=object()))
+    kvpp = SimpleNamespace(from_vllm_config=lambda cfg: SimpleNamespace(size=1))
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ascend_config", SimpleNamespace(KVPPConfig=kvpp))
+    monkeypatch.setattr(store_tiers, "store_key_prefixes", lambda pool, groups, md: {0: ["model@"]})
+    monkeypatch.setattr(store_tiers, "_endpoint", lambda: "http://127.0.0.1/batch_query_keys")
+    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+    pool = SimpleNamespace(
+        compress_ratios=None,
+        tp_mismatch=False,
+        pcp_size=1,
+        dcp_size=1,
+        hash_block_size=16,
+        kv_cache_group_ids=[0],
+        cacheable_group_ids=[0],
+        grouped_block_size=[32],
+    )
+    scheduler = SimpleNamespace(
+        connector=SimpleNamespace(connector_scheduler=pool),
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256")),
+    )
+    registry = SimpleNamespace(
+        contract={"geometry": {"hash_block_size": 16}, "groups": [{"group_idx": 0, "block_size": 32}]}
+    )
+    observer = store_tiers.install_store_tier_observer(scheduler, registry)
+    try:
+        raw = b"a" * 32
+        assert observer.keys_for(dict(group=0, hash=raw)) == ["model@" + raw.hex()]
+    finally:
+        observer.close()
+        observer.close_query()
+    pool.compress_ratios = [4]
+    with pytest.raises(ValueError, match="uncompressed"):
+        store_tiers.install_store_tier_observer(scheduler, registry)
 
 
 def test_match_local_store_meta_endpoint(monkeypatch, tmp_path):
@@ -193,7 +244,7 @@ async def test_loopback_memcache_promote_evict_and_expire(cfg):
     cfg.group_modes = {0: "full"}
     rec = dict(
         layout(),
-        vllm_abi="0.23.0",
+        vllm_abi=None,
         engine_state_offload=True,
         ssd_enabled=True,
         cache_transfer_granularity=2,

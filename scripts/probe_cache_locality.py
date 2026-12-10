@@ -144,7 +144,7 @@ def run(args, result):
         arguments=vars(args),
         records=[],
         pairs=[],
-        scope="Idle explicitly pinned cache oracle; client connects directly to 2411; no cache_salt",
+        scope="Idle explicitly pinned cache oracle; client connects directly to 8811; no cache_salt",
         actual_rank_evidence="journal"
         if args.journal
         else "header pinning previously accepted; actual engine not observed here",
@@ -221,7 +221,7 @@ def run(args, result):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default="http://127.0.0.1:2411")
+    parser.add_argument("--url", default="http://127.0.0.1:8811")
     parser.add_argument("--model", default="qwen3.8")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--hot-rank", type=int, default=2)

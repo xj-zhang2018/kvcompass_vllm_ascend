@@ -41,7 +41,7 @@ def observe_offload_admission(scheduler, registry):
     allocate, cache = manager.allocate_slots, manager.cache_blocks
     allocation_signature = signature(allocate)
     if not {"num_external_computed_tokens", "delay_cache_blocks"} <= allocation_signature.parameters.keys():
-        raise ValueError("unsupported vLLM 0.23 external KV allocation signature")
+        raise ValueError("unsupported vLLM external KV allocation signature")
 
     @wraps(allocate)
     def allocate_slots(request, num_new_tokens, *args, **kwargs):

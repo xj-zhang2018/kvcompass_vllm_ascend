@@ -11,7 +11,29 @@ from pathlib import Path
 import httpx
 
 from kvcompass_ascend.config import Config
+from kvcompass_ascend.index import token_bytes
 from kvcompass_ascend.service import ResponseObserver
+
+
+def calibration_prompt(client, model, length):
+    """Render a short, unique seed; repeat valid token IDs up to the exact request length."""
+    if length <= 0:
+        raise ValueError("calibration length must be positive")
+    response = client.post(
+        "/tokenize",
+        json={
+            "model": model,
+            "prompt": uuid.uuid4().hex + "\nCalibrate KV cache reuse.",
+            "add_special_tokens": False,
+        },
+    )
+    response.raise_for_status()
+    seed = response.json()["tokens"]
+    if not isinstance(seed, list) or not seed:
+        raise ValueError("tokenizer returned no calibration token IDs")
+    token_bytes(seed)
+    repeats, tail = divmod(length, len(seed))
+    return seed * repeats + seed[:tail]
 
 
 def main():
@@ -37,13 +59,7 @@ def main():
             for length in lengths:
                 samples = []
                 for _ in range(args.repeats):
-                    nonce = uuid.uuid4().hex
-                    prompt = nonce + "\n" + ("Calibrate cold prefill on an idle replica. " * length)
-                    response = client.post("/tokenize", json={"model": cfg.served_model, "prompt": prompt})
-                    response.raise_for_status()
-                    tokens = response.json()["tokens"][:length]
-                    if len(tokens) != length:
-                        raise RuntimeError("tokenized calibration prompt is shorter than requested")
+                    tokens = calibration_prompt(client, cfg.served_model, length)
                     observer = ResponseObserver()
                     start = time.perf_counter()
                     with client.stream(

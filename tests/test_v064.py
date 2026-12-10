@@ -40,7 +40,7 @@ def argv(arm):
     args = ["python", "vllm", "serve", c["model_path"]]
     values = {
         "--served-model-name": c["served_model"],
-        "--port": 2411,
+        "--port": c["api_port"],
         "--api-server-count": 1,
         "--distributed-executor-backend": "mp",
         "--data-parallel-size": 4,
@@ -145,6 +145,7 @@ def p1_fixture(tmp_path):
     p1 = tmp_path / "p1"
     p1.mkdir()
     cfg = Config.load(Path(__file__).resolve().parents[1] / "evidence/server_config_v2_reported.json")
+    cfg.upstream = f"http://127.0.0.1:{conditions()['api_port']}"
     trace = tmp_path / "trace.jsonl"
     trace.write_text(
         "".join(

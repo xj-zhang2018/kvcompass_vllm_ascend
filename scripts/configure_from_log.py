@@ -41,8 +41,34 @@ def retarget_base(cfg, *, workers, served_model, namespace):
     return candidate
 
 
-def generate_config(cfg, text):
+def generate_config(cfg, text, *, store_measurement=False, store_costs=None):
     layouts = parse_layouts(text, cfg.workers)
+    if store_measurement or store_costs is not None:
+        from kvcompass_ascend.engine_state import layout_contract
+
+        if any(
+            str(row.get("vllm_version", "")).split(".")[:2] != ["0", "30"]
+            or row.get("ssd_enabled") is not True
+            or row.get("engine_state_offload") is not True
+            or row.get("engine_state_enabled") is not True
+            for row in layouts.values()
+        ):
+            raise ValueError("use the complete 0.30 bootstrap log with the tier observer enabled")
+        for row in layouts.values():
+            layout_contract(row)
+        if store_measurement:
+            # The measure process keeps the same connector and layout, with API tier scoring disabled.
+            layouts = {rank: dict(row, ssd_enabled=False) for rank, row in layouts.items()}
+        else:
+            if store_costs.get("config_sha256") != cfg.fingerprint() or any(
+                layout_contract(dict(row, ssd_enabled=False)) != cfg.engine_contract
+                for row in layouts.values()
+            ):
+                raise ValueError("measurements, calibrated config and bootstrap layouts must match")
+            cfg.engine_contract = None
+            cfg.ssd_enabled = cfg.cpu_enabled = True
+            cfg.gamma_ms_per_token = store_costs["gamma_ms_per_token"]
+            cfg.ssd_gamma_ms_per_token = store_costs["ssd_gamma_ms_per_token"]
     groups = layouts[0]["groups"]
     if any(layout["groups"] != groups for layout in layouts.values()):
         raise ValueError("DP replicas expose different cache layouts")
@@ -111,6 +137,13 @@ if __name__ == "__main__":
     parser.add_argument("--cut-mode", choices=("fixed", "observed"), help="override hybrid-aware default")
     parser.add_argument("--workers", type=int, help="new topology; requires --served-model and --namespace")
     parser.add_argument("--served-model", help="new server alias; requires --workers and --namespace")
+    store = parser.add_mutually_exclusive_group()
+    store.add_argument(
+        "--store-measurement",
+        action="store_true",
+        help="create the unpriced offload config from the tier-enabled 0.30 bootstrap",
+    )
+    store.add_argument("--store-costs", type=Path, help="bind a measured tier cost report to the same layout")
     parser.add_argument(
         "--namespace", help="new model/topology/precision identity; requires both other overrides"
     )
@@ -126,7 +159,12 @@ if __name__ == "__main__":
         )
         if Path(args.output).exists():
             parser.error("retarget output already exists; choose a new model-specific output path")
-    config = generate_config(config, Path(args.log).read_text(encoding="utf-8"))
+    config = generate_config(
+        config,
+        Path(args.log).read_text(encoding="utf-8"),
+        store_measurement=args.store_measurement,
+        store_costs=json.loads(args.store_costs.read_text()) if args.store_costs else None,
+    )
     if args.cut_mode:
         config.cut_mode = args.cut_mode
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)

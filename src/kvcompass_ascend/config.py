@@ -30,7 +30,7 @@ def strict_json(text):
 
 @dataclass
 class Config:
-    upstream: str = "http://127.0.0.1:2411"
+    upstream: str = "http://127.0.0.1:8811"
     served_model: str = "qwen3.8"
     namespace: str = "qwen3.5-9b:weights-v1:tp2:default-kv:text"
     workers: int = 4

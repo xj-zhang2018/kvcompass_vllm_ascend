@@ -1,0 +1,77 @@
+# vLLM-Ascend 0.30 单机三级 KV 调度
+
+`kvcompass_zxj` 将同一请求可复用的本地 NPU HBM 前缀和 MemCache DRAM、SSD 后缀纳入 DP 选路。AscendStore 和 MemCache 执行实际回载。推理 API 使用 8811。每个 DP rank 的 KV events、replay、EngineState 及 MemCache RPC/HTTP 使用各自的端口。
+
+## 准备测试环境
+
+在已加载 CANN、vLLM 0.30、vLLM-Ascend 0.30 和 MemCache 的同一个 Linux 容器执行。0.30 发布源码的 `requirements.txt` 固定 `memcache-hybrid==1.3.1` 和 `memfabric-hybrid==1.3.1`。范围包括单机内部 DP、单 API、`AscendStoreConnector`、`kv_both`、MemCache、异步非逐层回载、未压缩 Full Attention / Mamba、完整 SHA256 或 SHA256-CBOR、PCP=DCP=KVPP=1，无跨实例 TP 重排。模型使用 MTP 时，三个阶段须使用同一份 `SPECULATIVE_CONFIG`。[AscendStore 配置](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md)
+
+首次校准使用**专用测试实例和独占 MemCache 池**。采样期间会重置该实例所有 DP rank 的本地 HBM 前缀，定向移动本轮新建的测试键；某些 MTP 布局还会删除这次冷预热写出的测试尾块。脚本将 measure 的开发接口绑定在容器回环地址。校准完成后，active 使用正式服务模式。
+
+两个 MMC 配置须指向同一 MetaService。MetaService 的 HTTP metrics 地址要能从容器访问，LocalService 应已配置足够的 DRAM 和 SSD 容量。原部署已开启 SSD 时继续使用原配置。新配独占测试池时，请按现场硬件配置 `ock.mmc.local_service.dram.size`、`ock.mmc.local_service.storage.enabled`、UBS IO 的专用未挂载设备等参数。不要把数据盘或系统盘填入 `ubsio.disk.path`。MetaService 独立运行，LocalService 随 connector 加载。官方安装包默认的 MetaService 启动命令是 `/usr/local/memcache_hybrid/latest/aarch64-linux/bin/mmc_meta_service`，从已导出 `MMC_META_CONFIG_PATH` 的单独终端执行。已有 MetaService 直接复用。[安装运行](https://gitcode.com/Ascend/memcache/blob/v1.3.1/docs/zh/install_run.md) · [配置项](https://gitcode.com/Ascend/memcache/blob/v1.3.1/docs/zh/memcache_config.md)
+
+先按交付消息中的分支和完整 SHA 切到指定版本。以下命令在算法仓库根目录执行。
+
+```bash
+python -m pip install --no-deps --no-build-isolation -e .
+python -m kvcompass_ascend.installation --source-root "$PWD"
+python - <<'PY'
+from importlib.metadata import version
+for name in ("vllm", "vllm-ascend", "memcache-hybrid", "memfabric-hybrid"):
+    print(name, version(name))
+PY
+
+[[ -n ${MODEL_PATH:-} ]] || read -erp '模型目录绝对路径: ' MODEL_PATH
+[[ -n ${MMC_LOCAL_CONFIG_PATH:-} ]] || read -erp 'mmc-local.conf 绝对路径: ' MMC_LOCAL_CONFIG_PATH
+[[ -n ${MMC_META_CONFIG_PATH:-} ]] || read -erp 'mmc-meta.conf 绝对路径: ' MMC_META_CONFIG_PATH
+export MODEL_PATH MMC_LOCAL_CONFIG_PATH MMC_META_CONFIG_PATH
+export SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen3.8}"
+export DP_SIZE="${DP_SIZE:-4}" TP_SIZE="${TP_SIZE:-2}"
+```
+
+示例默认单机 DP4×TP2，需要 8 张卡；DP2×TP4 则分别导出 2 和 4。用 `DEVICE_IDS` 指定实际设备清单。保留原服务的模型长度、量化、内存占比、编译和 MTP 配置。脚本支持 `MAX_MODEL_LEN`、`MAX_NUM_BATCHED_TOKENS`、`MAX_NUM_SEQS`、`QUANTIZATION`、`GPU_MEMORY_UTILIZATION`、`EXECUTION_MODE`、`COMPILATION_CONFIG`、`SPECULATIVE_CONFIG` 和原有的 `KV_TRANSFER_CONFIG` JSON。其他 vLLM 参数在命令末尾用 `--` 传入，校准和正式运行两次传相同参数。
+
+## 首次测量，无需预填 DRAM 或 SSD 价格
+
+```bash
+export WORK="$PWD/logs/store30-$(date +%Y%m%d-%H%M%S)"
+python scripts/first_run_store_tiers.py --work "$WORK"
+```
+
+`--work` 指向新目录。程序先在 8811 启动 bootstrap 服务，从每个 EngineCore 实际布局提取分组、页大小、MTP 回看、模型与拓扑，测量各 rank 的冷 prefill 斜率 β，并为同构设备生成共享 β。随后退出该进程，在同一 8811 启动 measure 服务，保留真实 connector 和引擎完成反馈，通过原生 selector 派发。此时 `effective_active=false` 是预期状态。采样成功后自动退出测量服务并生成配置。
+
+默认固定 rank 0、串行请求，使用三个按实际页几何取整的命中长度，每档三组配对。每组先用唯一 token 前缀冷预热，三次测量使用同一份 token ID、rank、命中长度、剩余 prefill 和 1 个输出 token。MetaService 查询与介质准备均在 TTFT 计时区间以外。要覆盖业务长度，可加 `--lengths 8192,16384,32768 --repeats 5 --rank 0`，实际长度必须满足报告的对齐和模型上下文限制。若各 rank 的设备或 I/O 性能不同，应另选代表 rank 在新工作目录复测；目前配置给所有 rank 使用同一对回载系数。
+
+| 样本 | 准备及验收 |
+|---|---|
+| HBM | 同一 rank 复用已预热前缀。引擎反馈 local=L、external=0，外池 GET 与回温计数无增量。 |
+| DRAM | 清该测试实例的本地前缀，必要时仅预取本组测试键。所有必需分片有 READABLE DRAM 副本，实际 local=0、external=L，只观察到 DRAM 命中。 |
+| SSD | 清本地前缀，对指定测试键调用带 `locations=["LocalCPUBackend"]` 的迁移接口，等待全部必要分片仅在 SSD 可读，再发请求。要求 local=0、external=L，SSD GET 与成功回温有增量。共享键在回温后可能出现随后的 DRAM 命中。 |
+
+采集器按 DP rank 的 EngineState 验证原生 token 链、测试键归属及 TP/PP 分片。MTP 夹具会为同一测量前缀保留真实本地回看页，只清理已证明属于本轮的外部测试尾页。测量 HBM 冷态使用 `POST /reset_prefix_cache?reset_running_requests=false&reset_external=false`。实际命中不符、目标层不纯、MetaService 统计缺失、回温失败或混入其他流量时，查看报错和本轮日志，修正环境后重新采集。[vLLM 本地缓存重置接口](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/serve/dev/cache/api_router.py) · [MemCache API 与计数器](https://gitcode.com/Ascend/memcache/blob/v1.3.1/docs/zh/memcache_restful_api.md)
+
+每个命中长度 L 先取配对差 `TTFT_DRAM − TTFT_HBM` 和 `TTFT_SSD − TTFT_HBM` 的中位数，再按当前调度器的 `额外毫秒 = γ × L` 拟合过原点斜率。SSD 数值已包含经 DRAM 中转到 HBM 的端到端开销。两个系数的单位都是 ms/token。查看各长度的残差、重复间的离散程度及自由截距诊断，以判断线性近似在目标业务长度上是否合适。
+
+- `prefill.json` 是 β 的原始采样。
+- `samples.jsonl` 是逐请求证据，包含 TTFT、命中 token 和计数器。
+- `reload.json` 包含 `gamma_ms_per_token`、`ssd_gamma_ms_per_token`、配置指纹和 `fit_quality`。
+- `active.json` 绑定测量配置和本次完整 EngineCore 布局。bootstrap/measure 启动日志分别在该阶段目录的 `vllm.log`，测量路由日志在 `measure/journal.jsonl`。
+
+## 拉起正式服务和验证
+
+使用上一步的 WORK，或将 WORK 指向之前同一模型、并行拓扑、MTP 和存储配置的已校准目录。
+
+```bash
+export RUN=$(mktemp -d "$WORK/active.XXXXXXXX")
+nohup python scripts/serve_store_tiers.py active \
+    --config "$WORK/active.json" --run "$RUN" \
+    >"$RUN/vllm.log" 2>&1 </dev/null &
+echo "$!" >"$RUN/service.pid"
+printf 'PID %s，运行目录 %s\n' "$(cat "$RUN/service.pid")" "$RUN"
+
+python scripts/check_store_service.py --config "$WORK/active.json" --run "$RUN"
+```
+
+验证会等待 active readiness，检查 `/health` 和模型列表，向指定 rank 预热同一长前缀，再发送不固定 rank 的请求，对齐 dispatch 和 finish。成功应看到 `passed=true`、`routing_mode="active"`、同一 request ID 和实际执行 rank。日志中每个 rank 的 `tier_tokens` 按 HBM、DRAM、SSD 的顺序给出评分所用 token 当量；`reload_ms` 是预计耗时，实际外部命中总量由 finish 的 `external` 给出。物理 SSD 读和回温另见首次测量中的 SSD 样本。若未通过，最少保留本轮命令、版本、报错、`status.json`、`vllm.log` 末尾以及 `reload.json`（若已生成）。
+
+缓存目录只覆盖各引擎已观察并保留的分组块。运行时的 `KVCOMPASS_MMC_MAX_BLOCKS`、`KVCOMPASS_MMC_POLL_S`、`KVCOMPASS_MMC_TTL_S` 分别控制观测窗口、轮询间隔和证据有效期。硬件、模型、分片、量化或回载通路变化后重新校准。校准得到的代价和实机端到端吞吐是两项独立结果。

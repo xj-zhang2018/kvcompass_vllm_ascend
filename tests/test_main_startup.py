@@ -67,6 +67,7 @@ def test_inspection_scheduler_starts_without_external_compression_modules(monkey
                 block_pool=pool,
                 coordinator=NS(
                     scheduler_block_size=896,
+                    block_size=896,
                     single_type_managers=[],
                     kv_cache_config=self.kv_cache_config,
                 ),
@@ -100,6 +101,7 @@ def test_inspection_scheduler_starts_without_external_compression_modules(monkey
     fmt, payload = emitted[-1]
     layout = json.loads(payload)
     assert fmt == "KVCOMPASS_LAYOUT %s" and layout["rank"] == 1
+    assert layout["cache_geometry"]["hit_alignment_tokens"] == 896
     assert layout["capacity"]["available"] and layout["cache_replacement"]["policy"] == "native"
     assert "oscar" not in layout
     assert layout["dp_size"] == 1 and layout["dp_size_scope"] == "engine_process"

@@ -61,6 +61,7 @@ def test_nonstandard_json_numbers_rejected_even_in_unused_fields(tmp_path):
 
 
 def test_original_configuration_canonical_fingerprint_is_preserved(cfg):
+    cfg.upstream = "http://127.0.0.1:2411"  # Historical control whose digest is pinned below.
     cfg.engine_state_enabled = True
     original = asdict(cfg)
     for key in (

@@ -23,7 +23,15 @@ def source_pool():
         node
         for node in cls.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in ("cache_full_blocks", "_build_block_stored_event", "emit_cached_block_events")
+        and node.name
+        in (
+            "cache_full_blocks",
+            "_build_block_stored_event",
+            "emit_cached_block_events",
+            "cache_partial_block",
+            "_get_partial_block_hash",
+            "_get_partial_block_parent_hash_and_start",
+        )
     ]
     namespace = dict(
         BlockStored=original.BlockStored,
@@ -47,6 +55,9 @@ def source_pool():
     pool.medium = "GPU"
     pool.kv_event_queue = []
     pool.actual_hashes = set()
+    pool.cached_block_hash_to_block = SimpleNamespace(
+        contain=lambda value, block_id: value in pool.actual_hashes
+    )
 
     def insert(value, block, *, num_tokens):
         pool.actual_hashes.add(value)
@@ -139,6 +150,24 @@ def test_full_attention_producer_is_unchanged_and_install_is_idempotent():
     assert event.block_hashes == [20, 40] and event.token_ids == request.all_token_ids
     assert event.parent_block_hash is None and event.block_size == 4
     assert pool.actual_hashes == {(20, 0), (40, 0)}
+
+
+def test_modern_partial_full_page_reuse_does_not_advertise_absent_full_hash(discovery, cfg):
+    pool, api, original = source_pool()
+    request, blocks = request_and_blocks((False, False))
+    blocks[0].block_id = 0
+    cfg.group_modes = {0: "full"}
+    cfg.cuts = [6, 8]
+    install_pool_event_adapter(pool, set(), full_groups={0}, api=api)
+    assert pool.cache_partial_block(request, blocks[0], 6, 0, 8) == (30, 0)
+    (event,) = pool.kv_event_queue
+    assert event.parent_block_hash is None and event.token_ids == list(range(1, 7))
+    discovery.apply(0, wire_event(original, event))
+    keys = prefix_keys(request.all_token_ids, cfg.cuts, cfg.namespace)
+    assert discovery.index.lookup(keys[6]) == 1
+    pool.emit_cached_block_events(request, 1, 8, 0)
+    assert pool.kv_event_queue == [event]
+    assert discovery.index.lookup(keys[8]) == 0
 
 
 def test_normalization_failure_clears_observation_without_changing_cache(caplog):

@@ -162,7 +162,7 @@ def run(args, result):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
-    parser.add_argument("--url", default="http://127.0.0.1:2411")
+    parser.add_argument("--url", default="http://127.0.0.1:8811")
     parser.add_argument("--status", default="logs/inprocess_active.status.json")
     parser.add_argument("--journal", default="logs/inprocess_active.jsonl")
     parser.add_argument("--warm-rank", type=int, default=2)

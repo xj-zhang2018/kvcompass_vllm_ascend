@@ -1,4 +1,4 @@
-"""Exercise R2 on 2411 and correlate shadow recommendations with native outputs."""
+"""Exercise R2 on 8811 and correlate shadow recommendations with native outputs."""
 
 import argparse
 import json
@@ -183,7 +183,7 @@ def run(args, result):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default="http://127.0.0.1:2411")
+    parser.add_argument("--url", default="http://127.0.0.1:8811")
     parser.add_argument("--model", default="qwen3.8")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--warm-rank", type=int, default=2)
@@ -201,7 +201,7 @@ def main():
         and args.wait > 0
     ):
         parser.error("invalid workers/rank/tokens/minimum-hit/wait")
-    result = {"passed": False, "scope": "R2 exact shadow on the existing native 2411 API"}
+    result = {"passed": False, "scope": "R2 exact shadow on the existing native 8811 API"}
     try:
         run(args, result)
     except Exception as exc:

@@ -71,6 +71,15 @@ class InspectAsyncScheduler(AsyncScheduler):
             if model_config_path.is_file()
             else None
         )
+        coordinator = self.kv_cache_manager.coordinator
+        if legacy:
+            hit_alignment = getattr(coordinator, "lcm_block_size", coordinator.scheduler_block_size)
+        else:
+            # v0.30 UnitaryKVCacheCoordinator passes its block_size directly;
+            # the hybrid coordinator exposes the effective (possibly finer) alignment.
+            hit_alignment = getattr(coordinator, "_cache_hit_alignment_tokens", None)
+            if hit_alignment is None and len(groups) == 1:
+                hit_alignment = getattr(coordinator, "block_size", None)
         record = {
             "vllm_version": vllm_version,
             "vllm_abi": "0.23.0" if legacy else None,
@@ -93,8 +102,10 @@ class InspectAsyncScheduler(AsyncScheduler):
                 "config_sha256": config_sha,
             },
             "runtime_limits": {
-                name: getattr(self.scheduler_config, name, None)
-                for name in ("max_num_seqs", "max_num_batched_tokens", "max_model_len")
+                "max_num_seqs": getattr(self.scheduler_config, "max_num_seqs", None),
+                "max_num_batched_tokens": self.scheduler_config.max_num_batched_tokens,
+                # v0.30 SchedulerConfig accepts max_model_len as an InitVar.
+                "max_model_len": self.vllm_config.model_config.max_model_len,
             },
             "groups": groups,
             "mamba_cache_mode": self.cache_config.mamba_cache_mode,
@@ -107,11 +118,7 @@ class InspectAsyncScheduler(AsyncScheduler):
             "cache_geometry": {
                 "hash_block_size": self.kv_cache_manager.block_pool.hash_block_size,
                 "scheduler_block_size": self.kv_cache_manager.coordinator.scheduler_block_size,
-                "hit_alignment_tokens": getattr(
-                    self.kv_cache_manager.coordinator,
-                    "lcm_block_size" if legacy else "_cache_hit_alignment_tokens",
-                    self.kv_cache_manager.coordinator.scheduler_block_size if legacy else None,
-                ),
+                "hit_alignment_tokens": hit_alignment,
                 "max_num_batched_tokens": self.scheduler_config.max_num_batched_tokens,
                 "manager_classes": [
                     type(m).__name__ for m in self.kv_cache_manager.coordinator.single_type_managers
@@ -134,8 +141,9 @@ class InspectAsyncScheduler(AsyncScheduler):
         pools = {self.kv_cache_manager.block_pool}
         pools.update(manager.block_pool for manager in self.kv_cache_manager.coordinator.single_type_managers)
         checkpoint_groups = [group["group_idx"] for group in groups if group["kind"] == "mamba"]
+        full_groups = [group["group_idx"] for group in groups if group["kind"] == "full_attention"]
         for pool in pools:
-            install_pool_event_adapter(pool, checkpoint_groups)
+            install_pool_event_adapter(pool, checkpoint_groups, full_groups=full_groups if not legacy else ())
         state_enabled = os.environ.get("KVCOMPASS_ENGINE_STATE_ENABLED", "1")
         if state_enabled not in ("0", "1"):
             raise ValueError("KVCOMPASS_ENGINE_STATE_ENABLED must be 0/1")
@@ -152,7 +160,7 @@ class InspectAsyncScheduler(AsyncScheduler):
             raise ValueError("KVCOMPASS_SSD_ENABLED requires 0/1 and offload EngineState when enabled")
         if tier_flag == "1":
             record["ssd_enabled"] = True
-            # v0.23 propagates the effective EAGLE/MTP bit to every manager in a merged group.
+            # Ascend propagates the EAGLE/MTP decision to merged groups.
             managers = self.kv_cache_manager.coordinator.single_type_managers
             record["eagle_full_group_ids"] = [
                 g["group_idx"]
@@ -161,6 +169,18 @@ class InspectAsyncScheduler(AsyncScheduler):
             ]
             pool_scheduler = getattr(getattr(self, "connector", None), "connector_scheduler", None)
             record["cache_transfer_granularity"] = getattr(pool_scheduler, "cache_transfer_granularity", None)
+            if not legacy:
+                # v0.30 passes only the block-aligned local hit to AscendStore.
+                record["store_hbm_prefix_alignment"] = self.block_size
+                record["store_use_eagle"] = pool_scheduler.use_eagle
+        key_flag = os.environ.get("KVCOMPASS_CALIBRATION_KEYS", "0")
+        if key_flag not in ("0", "1") or (key_flag == "1" and state_offload != "1"):
+            raise ValueError("KVCOMPASS_CALIBRATION_KEYS requires 0/1 and offload EngineState when enabled")
+        if key_flag == "1":
+            from .store_tiers import checked_store_key_prefixes
+
+            prefixes = checked_store_key_prefixes(self, groups, record["cache_geometry"]["hash_block_size"])
+            record["store_key_prefixes"] = {str(g): keys for g, keys in prefixes.items()}
         if state_enabled == "1":
             from .engine_observer import install_engine_state
 

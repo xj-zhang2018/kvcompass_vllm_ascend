@@ -9,6 +9,7 @@
   "torch_npu": "2.10.0.post7",
   "dp": 4,
   "tp": 2,
+  "api_port": 8811,
   "api_servers": 1,
   "max_model_len": 262144,
   "max_num_batched_tokens": 4096,

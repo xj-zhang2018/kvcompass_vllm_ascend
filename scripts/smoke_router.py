@@ -79,7 +79,7 @@ def run(args, result, client_factory=httpx.Client):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backend", default="http://127.0.0.1:2411")
+    parser.add_argument("--backend", default="http://127.0.0.1:8811")
     parser.add_argument("--router", default="http://127.0.0.1:2410")
     parser.add_argument("--model", default="qwen3.8")
     parser.add_argument("--rank", type=int, default=2)

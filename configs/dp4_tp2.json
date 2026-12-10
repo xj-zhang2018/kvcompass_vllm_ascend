@@ -1,5 +1,5 @@
 {
-  "upstream": "http://127.0.0.1:2411",
+  "upstream": "http://127.0.0.1:8811",
   "served_model": "qwen3.8",
   "namespace": "qwen3.5-9b:weights-v1:tp2:default-kv:text",
   "workers": 4,

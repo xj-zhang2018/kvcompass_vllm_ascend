@@ -10,7 +10,7 @@ import httpx
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default="http://127.0.0.1:2411")
+    parser.add_argument("--url", default="http://127.0.0.1:8811")
     parser.add_argument("--model", default="qwen3.8")
     parser.add_argument("--tokens", type=int, default=8193)
     parser.add_argument("--minimum-hit", type=int, default=256)

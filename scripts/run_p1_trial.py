@@ -59,7 +59,7 @@ def execute(args, output, result):
         cfg.fingerprint() == old_summary["router_status_after"].get("config_sha256"),
         "P1 config differs from old A3",
     )
-    require(cfg.upstream.rstrip("/") == old_summary["url"].rstrip("/"), "use the same direct 2411 endpoint")
+    require(cfg.upstream.rstrip("/") == old_summary["url"].rstrip("/"), "use the same inference endpoint")
     expected_layout = [(i, i % cfg.workers, len(prefix)) for i, prefix in enumerate(prefixes)]
     require(warm_layout(old_warm) == expected_layout, "reference warmup ordering/placement differs")
     require(

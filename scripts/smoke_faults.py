@@ -201,7 +201,7 @@ def run(args, result):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default="http://127.0.0.1:2411")
+    parser.add_argument("--url", default="http://127.0.0.1:8811")
     parser.add_argument("--model", default="qwen3.8")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--warm-rank", type=int, default=2)
@@ -220,7 +220,7 @@ def main():
         and 640 < args.tokens <= 32769
     ):
         parser.error("invalid workers/rank/wait/tokens")
-    result = {"passed": False, "scope": "Real observation TCP cuts; inference stays directly on 2411"}
+    result = {"passed": False, "scope": "Real observation TCP cuts; inference stays directly on 8811"}
     try:
         run(args, result)
     except Exception as exc:

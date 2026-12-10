@@ -60,9 +60,9 @@ def report(manifest, root):
         require(
             endpoint.scheme == "http"
             and endpoint.hostname in ("127.0.0.1", "localhost", "::1")
-            and endpoint.port == 2411
+            and endpoint.port == manifest["conditions"].get("api_port", 2411)
             and endpoint.path in ("", "/"),
-            "all clients must directly use local 2411",
+            "all clients must directly use the recorded local inference port",
         )
         if installed is None:
             installed = launch.get("installed_versions")

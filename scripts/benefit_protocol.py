@@ -78,7 +78,7 @@ def safe_options(args):
 def validate_options(options, env, conditions, arm):
     expected = {
         "--served-model-name": conditions["served_model"],
-        "--port": "2411",
+        "--port": str(conditions.get("api_port", 2411)),
         "--api-server-count": str(conditions["api_servers"]),
         "--distributed-executor-backend": "mp",
         "--data-parallel-size": str(conditions["dp"]),

@@ -333,7 +333,7 @@ def run(args, result):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default="http://127.0.0.1:2411")
+    parser.add_argument("--url", default="http://127.0.0.1:8811")
     parser.add_argument("--model", default="qwen3.8")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--warm-rank", type=int, default=2)

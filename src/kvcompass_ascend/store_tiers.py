@@ -1,4 +1,4 @@
-"""Read MemCache 1.2 replica states for observed vLLM blocks, outside the scheduler thread."""
+"""Read MemCache 1.3 replica states for observed vLLM blocks, outside the scheduler thread."""
 
 import itertools
 import logging
@@ -6,14 +6,14 @@ import math
 import os
 import threading
 import time
-from collections import Counter, OrderedDict
-from functools import partial, wraps
+from collections import Counter
+from functools import partial
 from urllib.parse import quote, urlsplit
 
 import httpx
 
 LOG = logging.getLogger(__name__)
-READABLE = 1  # MemCache v1.2.x mmc_blob_state.h. ALLOCATED=0, REMOVING=2.
+READABLE = 1  # MemCache v1.3.x mmc_blob_state.h. ALLOCATED=0, REMOVING=2.
 
 
 def _endpoint():
@@ -219,111 +219,79 @@ class StoreTierObserver:
             self.close_query()
 
 
-def connector_keys(pool, groups, unit, get_block_hashes, replace_key_field, node, checkpoints=None):
-    raw, group = node["hash"], node["group"]
-    size = groups[group]["block_size"]
-    if not isinstance(raw, bytes):
-        return []
-    if len(raw) == 32 * (size // unit):
-        # vLLM v0.23 concatenates the native SHA256 units. AscendStore rehashes them.
-        units = [raw[i : i + 32] for i in range(0, len(raw), 32)]
-    elif len(raw) == 32 and size > unit and groups[group]["kind"] == "mamba" and checkpoints is not None:
-        # Partial checkpoint events carry only the final hash unit. Resolve
-        # the exact aligned group from the original request's own block hashes.
-        units = checkpoints.get((size, raw))
-        if not units:
-            return []
-    else:
-        return []
-    storage_hash = get_block_hashes(units, size, unit)[0]
-    keys = pool._generate_store_query_keys([storage_hash], kv_cache_group_id=group)[0]
-    if groups[group]["kind"] == "mamba" and pool.put_step > 1:
-        # Aligned-state groups have one shard for *every* TP rank, even in GQA/MLA.
-        keys = [
-            replace_key_field(key, "head_or_tp_rank", tp)
-            for key in keys
-            if "@head_or_tp_rank:0@" in key
-            for tp in range(pool.tp_size)
+def store_key_prefixes(pool, groups, metadata):
+    """Build immutable 0.30 non-layerwise key prefixes using the worker's wire format."""
+    model = pool.vllm_config.model_config.model.rstrip("/").split("/")[-1]
+    prefixes = {}
+    for group, row in groups.items():
+        # Non-layerwise aligned Mamba state is distinct on every TP rank.
+        # Attention KV replicas sharing a head write the same key.
+        heads = pool.tp_size if row["kind"] == "mamba" else (pool.tp_size - 1) // pool.put_step + 1
+        family = metadata.get_group_cache_family(pool.kv_cache_group_families, group)
+        prefixes[group] = [
+            metadata.PoolKey(
+                metadata.KeyMetadata(model, head, 0, pp, kv_cache_group_id=group, cache_family=family), ""
+            ).to_string()
+            for head in range(heads)
+            for pp in range(pool.pp_size)
         ]
-    return keys
+    return prefixes
 
 
-def observe_checkpoint_hashes(pool, groups, unit, limit):
-    strides = {
-        g["block_size"] // unit for g in groups.values() if g["kind"] == "mamba" and g["block_size"] > unit
-    }
-    table = OrderedDict()
-    if not strides:
-        return table
-    original = pool.get_num_new_matched_tokens
-
-    @wraps(original)
-    def observe(request, num_computed_tokens):
-        result = original(request, num_computed_tokens)
-        try:
-            # Bounded immutable hash references only. The observer never retains a request.
-            hashes = request.block_hashes
-            prompt_units = min(len(hashes), len(request.prompt_token_ids) // unit)
-            for stride in strides:
-                stop = min(prompt_units // stride, limit) * stride
-                for end in range(stride, stop + 1, stride):
-                    key = (stride * unit, hashes[end - 1])
-                    if key in table:
-                        table.move_to_end(key)
-                    else:
-                        table[key] = tuple(hashes[end - stride : end])
-                        if len(table) > limit:
-                            table.popitem(last=False)
-        except Exception as exc:
-            # Never fail a dispatched request because diagnostics cannot describe a block.
-            LOG.warning("Unavailable KV checkpoint hash units (%s)", type(exc).__name__)
-        return result
-
-    pool.get_num_new_matched_tokens = observe
-    return table
+def connector_keys(prefixes, node):
+    # vLLM and AscendStore 0.30 both use the final chained hash unit of the group.
+    # An unaligned partial checkpoint is a miss unless a real key exists for that exact endpoint.
+    raw = node["hash"]
+    if not isinstance(raw, bytes) or len(raw) != 32:
+        return []
+    suffix = raw.hex()
+    return [prefix + suffix for prefix in prefixes[node["group"]]]
 
 
-def install_store_tier_observer(scheduler, registry):
+def checked_store_key_prefixes(scheduler, group_rows, unit):
     from vllm import envs
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import get_block_hashes
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+    from vllm_ascend.ascend_config import KVPPConfig
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import metadata
 
     pool = scheduler.connector.connector_scheduler
-    geometry = registry.contract["geometry"]
-    unit = geometry["hash_block_size"]
-    groups = {g["group_idx"]: g for g in registry.contract["groups"]}
+    groups = {g["group_idx"]: g for g in group_rows}
     if (
         envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
-        or pool.use_compress
+        or pool.compress_ratios is not None
+        or pool.tp_mismatch
+        or KVPPConfig.from_vllm_config(scheduler.vllm_config).size != 1
         or pool.pcp_size != 1
         or pool.dcp_size != 1
         or pool.hash_block_size != unit
         or set(pool.kv_cache_group_ids) != set(groups)
+        or set(pool.cacheable_group_ids) != set(groups)
         or scheduler.vllm_config.cache_config.prefix_caching_hash_algo not in ("sha256", "sha256_cbor")
     ):
         raise ValueError(
-            "MemCache tier observations require full SHA256 event hashes, uncompressed groups and CP=1"
+            "MemCache tier observations require full SHA256 event hashes, cacheable uncompressed groups, "
+            "matching TP, CP=1 and KVPP=1"
         )
     if any(
         pool.grouped_block_size[g] != row["block_size"] or row["block_size"] % unit
         for g, row in groups.items()
     ):
         raise ValueError("MemCache and native cache group geometry differ")
+    return store_key_prefixes(pool, groups, metadata)
+
+
+def install_store_tier_observer(scheduler, registry):
+    prefixes = checked_store_key_prefixes(
+        scheduler, registry.contract["groups"], registry.contract["geometry"]["hash_block_size"]
+    )
     endpoint = _endpoint()
     limit = int(os.getenv("KVCOMPASS_MMC_MAX_BLOCKS", "1024"))
-    checkpoints = observe_checkpoint_hashes(pool, groups, unit, limit)
-
-    def keys_for(node):
-        return connector_keys(
-            pool, groups, unit, get_block_hashes, KVPoolWorker._replace_key_field, node, checkpoints
-        )
 
     timeout = 1.0
     client = httpx.Client(timeout=timeout, trust_env=False)
 
     observer = StoreTierObserver(
         registry,
-        keys_for,
+        partial(connector_keys, prefixes),
         partial(query_media, client, endpoint),
         limit=limit,
         period=float(os.getenv("KVCOMPASS_MMC_POLL_S", "2")),
