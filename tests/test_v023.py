@@ -121,11 +121,11 @@ def offload_scheduler(load_async=True):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("load_async", [True, "false"])
-async def test_v023_offload_snapshot_waits_for_native_receive_and_restores_local_hbm(cfg, load_async):
+@pytest.mark.parametrize(("vllm_abi", "load_async"), [("0.23.0", True), ("0.23.0", "false"), (None, True)])
+async def test_offload_snapshot_waits_for_native_receive_and_restores_local_hbm(cfg, vllm_abi, load_async):
     cfg.engine_state_enabled, cfg.engine_state_offload = True, True
     scheduler = offload_scheduler(load_async)
-    record = dict(layout(), vllm_abi="0.23.0", engine_state_offload=True)
+    record = dict(layout(), vllm_abi=vllm_abi, engine_state_offload=True)
     registry = install_engine_state(scheduler, record, start_server=False)
     discovery = Discovery(cfg, ExactIndex(cfg.workers), require_layout=True)
     subscriber = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))

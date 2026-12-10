@@ -15,7 +15,7 @@ def validate_offload_connector(scheduler, layout):
     connector = getattr(scheduler, "connector", None)
     pool_scheduler = getattr(connector, "connector_scheduler", None)
     if (
-        layout.get("vllm_abi") != "0.23.0"
+        layout.get("vllm_abi") not in ("0.23.0", None)  # InspectAsyncScheduler emits None on vLLM 0.30.
         or config is None
         or config.kv_connector != "AscendStoreConnector"
         or config.kv_role != "kv_both"
@@ -26,7 +26,9 @@ def validate_offload_connector(scheduler, layout):
         or getattr(connector, "use_layerwise", None) is not False
         or pool_scheduler is None
     ):
-        raise ValueError("offload EngineState requires vLLM 0.23 AscendStoreConnector kv_both with MemCache")
+        raise ValueError(
+            "offload EngineState requires a supported vLLM ABI and AscendStoreConnector kv_both with MemCache"
+        )
     # The v0.23 connector checks Python truthiness. Legacy launchers passed strings.
     load_async = getattr(pool_scheduler, "load_async", None)
     if load_async is not True and load_async not in ("true", "false"):
