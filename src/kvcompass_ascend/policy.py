@@ -105,6 +105,7 @@ class RouterPolicy:
         self.profile_enabled = False
         self.trusted_token_ids = False
         self.inflight_prefixes = None
+        self.hint_deadline_ns = None
         self.inflight_signature = ()
         self.lookup_timing_us = {}
         self.engine_progress = [None] * cfg.workers
@@ -211,7 +212,14 @@ class RouterPolicy:
                 self.cfg.namespace,
                 self.cfg.engine_contract,
                 trusted_token_ids=self.trusted_token_ids,
+                deadline_ns=self.hint_deadline_ns,
             )
+            if (
+                not self.inflight_signature
+                and self.hint_deadline_ns is not None
+                and time.perf_counter_ns() >= self.hint_deadline_ns
+            ):
+                store["optional_skipped"] = "hash_budget"
         else:
             keys = prefix_keys(
                 tokens, query_lengths, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids

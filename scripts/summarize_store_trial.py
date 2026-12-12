@@ -8,9 +8,38 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from audit_store_routing import aisbench_evidence, assess, is_count
+from analyze_router_log import distribution
+from audit_store_routing import aisbench_evidence, assess, is_count, selected
 from prometheus_client.parser import text_string_to_metric_families
 from store_reference import read_profile
+
+# Fixture sizes are the v3 experiment protocol; never derive routing from dataset names.
+V3_DATASETS = {
+    "hit80": ("32k_228", 228),
+    "hit50": ("32k_233_hit50_mean20", 233),
+    "hit30": ("32k_190_hit30_mean20", 190),
+}
+
+
+def dataset_spec(path):
+    """Validate JSONL records even if the file lacks its final newline."""
+    if not path.is_file():
+        raise ValueError("请提供 v3 的 GSM8K JSONL 文件")
+    count = 0
+    with path.open("rb") as stream:
+        for count, row in enumerate(stream, 1):
+            try:
+                json.loads(row)
+            except ValueError:
+                raise ValueError(f"第 {count} 行为空或不是有效 JSON") from None
+    for name, (folder, expected) in V3_DATASETS.items():
+        if folder in (path.parent.name, path.resolve().parent.name) and count != expected:
+            raise ValueError(f"{name} 应有 {expected} 条，实有 {count} 条")
+    for name, (_, expected) in V3_DATASETS.items():
+        if count == expected:
+            return name, count
+    raise ValueError(f"实际 {count} 条，和 v3 的 hit80、hit50、hit30 数量均不一致")
+
 
 _COUNTERS = {
     "request_success_total",
@@ -170,6 +199,133 @@ def execution(run, offonly, lines, issues):
     return workers
 
 
+def record_store(dispatch):
+    return (dispatch.get("decision") or {}).get("store") or {}
+
+
+def timing_lines(business, status, report):
+    """Show latency tails by ordinal only, hiding IDs, tokens, paths and log strings."""
+    fields = ("identity", "index_and_holder_scan", "queue_and_score", "eligibility_and_guards")
+    measured = [(i, d) for i, d in enumerate(business, 1) if d.get("shadow_us") is not None]
+    budget = (status.get("active_options") or {}).get("budget_ms")
+    timeouts = sum(d["shadow_us"] > budget * 1000 for _, d in measured) if budget else "?"
+    fallbacks = report["routing"]["fallback_reasons"].get("time_budget", 0)
+    skipped = Counter()
+    for dispatch in business:
+        store = record_store(dispatch)
+        skip = store.get("optional_skipped")
+        # One slow hash can exhaust the later admission budget as well.
+        skipped["hash_budget"] += skip == "hash_budget"
+        skipped["selection_budget"] += (
+            skip == "selection_budget" or (store.get("joint") or {}).get("reason") == "budget"
+        )
+        skipped["hint_budget"] += (
+            skip == "hint_budget" or (store.get("inflight_prefix") or {}).get("reason") == "budget"
+        )
+    yield (
+        f"选路预算 {budget or '?'} ms，超预算/回退 {timeouts}/{fallbacks}，"
+        f"跳过哈希/评分/P1 {skipped['hash_budget']}/{skipped['selection_budget']}/{skipped['hint_budget']}"
+    )
+    if not any(d.get("timing_us") for _, d in measured):
+        return
+
+    def ms(v):
+        return f"{v / 1000:.2f}" if v is not None else "-"
+
+    details = [row.get("timing_us") or {} for _, row in measured]
+    p99 = [distribution(d.get(k) for d in details).get("p99") for k in fields]
+    yield "分项 identity/scan/score/guards P99 ms　" + "/".join(map(ms, p99))
+    # Component quantiles are not additive. Keep the four observed values of each slow dispatch.
+    slow = []
+    for i, d in sorted(measured, key=lambda pair: -pair[1]["shadow_us"])[:3]:
+        if d["shadow_us"] < report["selection_us"]["p99"]:
+            break
+        parts = "/".join(ms((d.get("timing_us") or {}).get(k)) for k in fields)
+        slow.append(f"#{i} {ms(d['shadow_us'])} [{parts}]")
+    yield "≥P99 总耗时 [同序分项] ms　" + "　".join(slow)
+
+
+def admission_lines(business, finished, fallbacks):
+    stage, reasons, counts = Counter(), Counter(), Counter()
+    for d in business:
+        store = record_store(d)
+        hint = store.get("inflight_prefix") or {}
+        joint = store.get("joint") or {}
+        active = d["routing_mode"] == "active"
+        rank = d["dispatch_rank"]
+        counts["step"] += bool(store.get("decode_step_ms"))
+        counts["joint"] += bool(joint)
+        spare = selected((store.get("capacity") or {}).get("spare_blocks"), rank)
+        if spare is not None:
+            counts["capacity_samples"] += 1
+            counts["negative_spare"] += spare < 0
+        reason = joint.get("reason")
+        if reason in ("decode", "capacity") and joint["original_rank"] != joint["rank"]:
+            # Joint re-ranking precedes P1 and final admission. A veto or another winner
+            # is not evidence that this particular rank change actually reached the engine.
+            counts[reason] += 1
+            if active and joint["rank"] == rank and not hint.get("applied"):
+                counts[reason + "_selected"] += 1
+        reasons[hint.get("reason")] += 1
+        if hint.get("shared_tokens_hint", 0) <= 0:
+            continue
+        counts["hint"] += 1
+        counts["progress"] += hint.get("progress_tokens", 0) > 0
+        kind = hint.get("stage")
+        stage[kind] += 1
+        if hint.get("applied"):
+            counts["applied"] += 1
+            if active and rank == hint.get("candidate_rank"):
+                f = finished[d["request_id"]]
+                counts["selected"] += 1
+                stage[kind, "selected"] += 1
+                counts["hit"] += f["actual_cached_tokens"] > 0
+                counts["hbm"] += f["actual_local_cached_tokens"] > 0
+                depth = hint.get("predicted_tokens") or hint.get("progress_tokens")
+                if kind == "predicted" and depth:
+                    counts["predicted_depth"] += 1
+                    counts["covered"] += f["actual_cached_tokens"] >= depth
+                    counts["local_covered"] += f["actual_local_cached_tokens"] >= depth
+    if not counts["step"]:
+        return
+    yield (
+        f"P0 单轮压力覆盖 {counts['step']}，容量/Decode/冷请求保护 "
+        f"{fallbacks.get('store_capacity_pressure', 0)}/{fallbacks.get('store_decode_pressure', 0)}/"
+        f"{fallbacks.get('cold_native_pressure', 0)}"
+    )
+    if counts["joint"]:
+        yield (
+            f"P0 相对初选改派，Decode 最终采用/提议 {counts['decode_selected']}/{counts['decode']}，"
+            f"容量 {counts['capacity_selected']}/{counts['capacity']}，"
+            f"实际落点预计余量为负/有估算 {counts['negative_spare']}/{counts['capacity_samples']}"
+        )
+    yield (
+        f"P1 在途机会/有进度/干预/落到目标/其中命中/其中 HBM "
+        f"{counts['hint']}/{counts['progress']}/{counts['applied']}/"
+        f"{counts['selected']}/{counts['hit']}/{counts['hbm']}"
+    )
+    if counts["predicted_depth"]:
+        yield (
+            f"P1 预测改派后命中覆盖预测长度 HBM/任意层/总数 "
+            f"{counts['local_covered']}/{counts['covered']}/{counts['predicted_depth']}"
+        )
+    if counts["hint"] or reasons["budget"]:
+        if counts["joint"] or stage["predicted"] or stage["observed"]:
+            opportunities = (
+                f"预测与已观测各自采用/机会 {stage['predicted', 'selected']}/{stage['predicted']}、"
+                f"{stage['observed', 'selected']}/{stage['observed']}"
+            )
+        else:
+            opportunities = "阶段未记录"
+        yield f"P1 {opportunities}，已有命中/已同实例 {reasons['verified_prefix']}/{reasons['already_local']}"
+        yield (
+            f"P1 等待/缺样本/过期/进度不足/回载中/太晚/压力/排队/预算 "
+            f"{reasons['waiting']}/{reasons['no_sample']}/{reasons['stale_progress']}/"
+            f"{reasons['no_progress'] + reasons['unaligned']}/{reasons['loading']}/"
+            f"{reasons['too_late']}/{reasons['pressure']}/{reasons['queue_cost']}/{reasons['budget']}"
+        )
+
+
 def routing(run, window, expected, tokens, concurrency, lines, issues):
     status = load(run, "status.json")
     if (
@@ -219,7 +375,7 @@ def routing(run, window, expected, tokens, concurrency, lines, issues):
     ):
         issues.append("未观察到 adaptive 主动调度")
     coverage = report["coverage"]
-    counters, hint_reasons = Counter(), Counter()
+    counters = Counter()
     first = {r["request_id"]: r["monotonic_ns"] for r in rows if r["type"] == "first_token"}
     business = [d for d in dispatch if d["request_id"] not in warmup]
     for i, d in enumerate(business):
@@ -232,33 +388,11 @@ def routing(run, window, expected, tokens, concurrency, lines, issues):
         ):
             raise ValueError("invalid actual token counts")
         decision = d.get("decision") or {}
-        store = decision.get("store") or {}
         if i < concurrency:
             counters["first_ns"] += first[d["request_id"]] - d["monotonic_ns"]
             tiers = decision.get("tier_tokens")
             if tiers and external and not any(tiers[d["dispatch_rank"]][1:]):
                 counters["first_missed"] += 1
-        hint = store.get("inflight_prefix") or {}
-        counters["step"] += bool(store.get("decode_step_ms"))
-        if hint.get("shared_tokens_hint", 0) > 0:
-            counters["hint"] += 1
-            reason = hint.get("reason")
-            if reason in (
-                "verified_prefix",
-                "already_local",
-                "no_progress",
-                "stale_progress",
-                "pressure",
-                "queue_cost",
-            ):
-                hint_reasons[reason] += 1
-            counters["progress"] += hint.get("progress_tokens", 0) > 0
-            if hint.get("applied"):
-                counters["applied"] += 1
-                if d["routing_mode"] == "active" and d["dispatch_rank"] == hint.get("candidate_rank"):
-                    counters["selected"] += 1
-                    counters["hit"] += local + external > 0
-                    counters["hbm"] += local > 0
     act = report["actual"]
     h, e = act["local_hit_fraction"], act["external_hit_fraction"]
     lines.append(
@@ -282,24 +416,8 @@ def routing(run, window, expected, tokens, concurrency, lines, issues):
             f"前 {batch} 条派发到首字均值 {counters['first_ns'] / batch / 1e6:.1f} ms，"
             f"外池零预测后命中 {counters['first_missed']}"
         )
-    if counters["step"]:
-        lines.append(
-            f"P0 单轮压力覆盖 {counters['step']}，容量/Decode/冷请求保护 "
-            f"{fallbacks.get('store_capacity_pressure', 0)}/{fallbacks.get('store_decode_pressure', 0)}/"
-            f"{fallbacks.get('cold_native_pressure', 0)}"
-        )
-        lines.append(
-            f"P1 在途机会/有进度/干预/落到目标/其中命中/其中 HBM "
-            f"{counters['hint']}/{counters['progress']}/{counters['applied']}/"
-            f"{counters['selected']}/{counters['hit']}/{counters['hbm']}"
-        )
-        if counters["hint"]:
-            lines.append(
-                f"P1 已有命中/已同实例/无新鲜进度/压力限制/队列代价限制 "
-                f"{hint_reasons['verified_prefix']}/{hint_reasons['already_local']}/"
-                f"{hint_reasons['no_progress'] + hint_reasons['stale_progress']}/"
-                f"{hint_reasons['pressure']}/{hint_reasons['queue_cost']}"
-            )
+    lines.extend(timing_lines(business, status, report))
+    lines.extend(admission_lines(business, finished, fallbacks))
     if confidence := status.get("store_confidence"):
         lines.append(
             f"HBM 置信度 {[round(x, 3) for x in confidence['hbm']]}，"
@@ -308,8 +426,12 @@ def routing(run, window, expected, tokens, concurrency, lines, issues):
         )
 
 
-def summarize(run, expected, tokens, *, offonly=False, commit="", expected_concurrency=None):
+def summarize(
+    run, expected, tokens, *, offonly=False, commit="", expected_concurrency=None, dataset_label=None
+):
     lines, issues = [], []
+    if dataset_label and V3_DATASETS[dataset_label][1] != expected:
+        issues.append("请求数与 v3 档位不符")
     stage = "启动日志及执行回执"
     try:
         if (run / "trial.exit").exists() and (run / "trial.exit").read_text().strip() != "0":
@@ -330,6 +452,8 @@ def summarize(run, expected, tokens, *, offonly=False, commit="", expected_concu
         # Only bounded, non-sensitive diagnostics are pasted back to the developer.
         issues.append(f"{stage}缺失或异常")
     name = "offonly" if offonly else "KVCompass adaptive"
+    if dataset_label:
+        name += " " + dataset_label
     verdict = "无效" if issues else "数据完整"
     lines.insert(0, f"【{name}{' ' + commit if commit else ''} 单轮】{verdict}")
     if issues:
@@ -343,6 +467,7 @@ def main():
     parser.add_argument("--expected-requests", type=int, required=True)
     parser.add_argument("--output-tokens", type=int, required=True)
     parser.add_argument("--expected-concurrency", type=int)
+    parser.add_argument("--dataset-label", choices=V3_DATASETS)
     parser.add_argument("--offonly", action="store_true", help="audit an offload-only trial with deploy.log")
     parser.add_argument("--commit", default="", help="optional Git SHA label from the trial runner")
     args = parser.parse_args()
@@ -359,6 +484,7 @@ def main():
         offonly=args.offonly,
         commit=args.commit,
         expected_concurrency=args.expected_concurrency,
+        dataset_label=args.dataset_label,
     )
     print(summary)
     if not passed:

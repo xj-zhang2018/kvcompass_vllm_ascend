@@ -182,6 +182,15 @@ class PhaseReservations:
                 store_pressure=decision.store["pressure"][rank],
                 store_reload_ms=decision.reload_ms[rank],
             )
+        if getattr(self.policy, "store_confidence", None) is not None:
+            state = self.policy.discovery.ranks[rank]
+            if "store_reserved_at" not in entry:
+                entry["store_reserved_at"] = time.monotonic()
+            entry.update(
+                store_generation=(state.engine_epoch, state.recovery_generation),
+                store_local_tokens=decision.tier_tokens[rank][0] if decision and decision.tier_tokens else 0,
+                output_tokens=output_tokens,
+            )
         self.entries[request_id] = entry
         self.policy.reservations[request_id] = (rank, prefill + decode)
         return dict(entry)

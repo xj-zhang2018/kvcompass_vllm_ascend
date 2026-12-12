@@ -128,6 +128,7 @@ class StoreProgress:
                     prefill_target=target,
                     remaining_prefill_tokens=remaining,
                     context_tokens=context,
+                    scheduled_tokens=scheduled,
                     external_tokens=external,
                     load_elapsed_ms=receive.elapsed_ms if receive else None,
                 )

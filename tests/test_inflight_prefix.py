@@ -174,3 +174,115 @@ def test_best_progress_uses_actual_common_depth_not_longest_waiting_owner():
     assert idx.best_progress(0, query, limits.__getitem__) == 8
     limits["shallow"] = 32
     assert idx.best_progress(0, query, limits.__getitem__) == 32
+
+
+@pytest.mark.parametrize("expire_after", [0, 1, 4, 8])
+@pytest.mark.parametrize("trusted", [False, True])
+def test_deadline_discards_optional_signature_only(monkeypatch, expire_after, trusted):
+    # The last required key follows several skipped optional cuts. Hashing
+    # must continue from the last processed byte, including any skipped data.
+    tokens = list(range(3201))
+    contract = layout(320, eagle=True)
+    cuts = [310, 641, 2989, 3201]
+    timestamps = iter(range(100))
+    monkeypatch.setattr(inflight_prefix, "time", SimpleNamespace(perf_counter_ns=lambda: next(timestamps)))
+    keys, signature = prefix_keys_with_inflight(
+        tokens, cuts, "ns", contract, trusted_token_ids=trusted, deadline_ns=expire_after
+    )
+    assert keys == prefix_keys(tokens, cuts, "ns")
+    assert signature == ()
+
+
+def test_expired_empty_directory_never_hashes_the_hint(monkeypatch):
+    monkeypatch.setattr(inflight_prefix, "time", SimpleNamespace(perf_counter_ns=lambda: 5))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the optional hint must not be built")
+
+    monkeypatch.setattr(inflight_prefix, "_hint_cuts", unexpected)
+    assert prefix_keys_with_inflight(list(range(500)), [], "ns", layout(), deadline_ns=5) == ({}, ())
+
+
+def test_tier_and_private_hashes_keep_original_digest_across_many_update_boundaries(monkeypatch):
+    updates = []
+
+    class Trace:
+        def __init__(self, ns):
+            self.sha = hashlib.sha256(ns.encode() + b"\x00")
+
+        def update(self, value):
+            updates.append(len(value))
+            self.sha.update(value)
+
+        def digest(self):
+            return self.sha.digest()
+
+    monkeypatch.setattr(inflight_prefix, "new_digest", Trace)
+    tokens = [2**32 - 1] + list(range(32192))
+    cuts = [1, 496, 511, 512, 513, 2047, 2048, 32000, len(tokens)]
+    keys, signature = prefix_keys_with_inflight(
+        tokens, cuts, "测", layout(640, eagle=True), trusted_token_ids=True, deadline_ns=2**63
+    )
+    assert 0 < max(updates) < 2048
+    assert keys == prefix_keys(tokens, cuts, "测")
+    for depth, digest in signature:
+        n = depth + 640
+        assert digest == hashlib.sha256("测\0".encode() + struct.pack(f"<{n}I", *tokens[:n])).digest()
+
+
+@pytest.mark.parametrize("invalid", [-1, 2**32, 1.5])
+def test_trusted_packing_validates_exactly_the_accessed_prefix(invalid):
+    keys = prefix_keys([1, 2], [1], "x")
+    assert prefix_keys([1, invalid], [1], "x", trusted_token_ids=True) == keys
+    with pytest.raises((struct.error, OverflowError, TypeError)):
+        prefix_keys_with_inflight([1, 2, invalid, 4, 5], [1], "x", layout(), trusted_token_ids=True)
+
+
+@pytest.mark.parametrize("eagle", [True, False])
+def test_matching_lookup_and_progress_against_exhaustive_reference(eagle):
+    rng = random.Random(734)
+    idx = InflightPrefixes(4, max_keys=65536, ttl_s=100)
+    idx.reset(("epoch", 0))
+    contract = layout(7, eagle)
+    query = hints(list(range(741)), contract=contract)
+    sources = {}
+    for i in range(150):
+        n = rng.randrange(1, 1200)
+        common = rng.choice([0, 40, 350, 737, 741, rng.randrange(n)])
+        tokens = list(range(min(n, common))) + [32768 + i] * max(0, n - common)
+        sig = hints(tokens, contract=contract)
+        rank, rid = rng.randrange(4), str(rng.randrange(50))
+        idx.add(rid, rank, sig)
+        sources.pop(rid, None)
+        if sig:
+            sources[rid] = (rank, sig, rng.randrange(n + 1))
+        expected = []
+        for r in range(4):
+            matches = []
+            progress = 0
+            for name, (owner, signature, cap) in sources.items():
+                if owner != r:
+                    continue
+                shared = [a[0] for a, b in zip(query, signature) if a == b]
+                if shared:
+                    matches.append((name, shared[-1]))
+                    progress = max(progress, max((d for d in shared if d <= cap), default=0))
+            assert list(idx.matching(r, query)) == matches
+            assert idx.best_progress(r, query, lambda candidate: sources[candidate][2]) == progress
+            expected.append(max(matches, key=lambda pair: pair[1], default=None))
+        assert idx.lookup(query) == expected
+
+
+def test_matching_and_best_progress_apply_expiry_without_prior_lookup(monkeypatch):
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(inflight_prefix, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    idx = InflightPrefixes(1, max_keys=20, ttl_s=3)
+    idx.reset(("epoch", 0))
+    query = hints(list(range(32)))
+    idx.add("one", 0, query)
+    clock.now = 3
+    assert list(idx.matching(0, query)) == []
+    idx.add("two", 0, query)
+    clock.now = 6
+    assert idx.best_progress(0, query, lambda _: 12) == 0
+    assert len(idx) == 0

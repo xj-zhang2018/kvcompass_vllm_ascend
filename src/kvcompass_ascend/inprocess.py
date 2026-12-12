@@ -33,6 +33,7 @@ from .prefix_opportunity import sketch
 from .runtime_probe import RuntimeTimings
 from .shared_store import verified_observation
 from .store_admission import producer_hint
+from .store_joint import joint_select
 
 LOG = logging.getLogger(__name__)
 
@@ -357,7 +358,17 @@ class InProcessRuntime:
                 except (ValueError, TypeError, AttributeError):
                     # Native-relative guards fall back without this context; never run a selector twice.
                     pass
-            decision = self.policy.decide(request.prompt_token_ids)
+            # Leave room for mandatory directory lookups, the calibrated
+            # scorer, and the final native admission guard. Never extend the
+            # configured wall clock budget to accommodate optional work.
+            if prefixes is not None:
+                budget_ns = int(self.budget_ms * 1_000_000)
+                self.policy.hint_deadline_ns = start + budget_ns * 3 // 4
+                selection_deadline = start + budget_ns * 9 // 10
+            try:
+                decision = self.policy.decide(request.prompt_token_ids)
+            finally:
+                self.policy.hint_deadline_ns = None
             if prefixes is not None:
                 confidence = self.policy.store_confidence
                 prefixes.reset(confidence.generation if confidence.pool_verified else None)
@@ -370,14 +381,24 @@ class InProcessRuntime:
                 elif type(decision.rank) is not int or not 0 <= decision.rank < self.cfg.workers:
                     raise ValueError("invalid active rank")
                 else:
-                    if signature and native_view is not None:
-                        producer_hint(
+                    if prefixes is not None and native_view is not None:
+                        joint_select(
                             self.policy,
                             decision,
                             native_view,
-                            signature,
                             len(request.prompt_token_ids),
+                            self.policy.current_output_tokens,
+                            selection_deadline,
                         )
+                        if signature:
+                            producer_hint(
+                                self.policy,
+                                decision,
+                                native_view,
+                                signature,
+                                len(request.prompt_token_ids),
+                                deadline_ns=selection_deadline,
+                            )
                     gate, admission = affinity_admission(
                         self.policy, decision, native_view, len(request.prompt_token_ids)
                     )

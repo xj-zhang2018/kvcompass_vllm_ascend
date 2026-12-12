@@ -1,11 +1,10 @@
 """API-local common-prefix hints for unfinished prefills. Never publish these as KV hits."""
 
 import math
-import struct
 import time
 from collections import OrderedDict
 
-from .index import KEY_MASK, new_digest, prefix_keys, token_bytes
+from .index import KEY_MASK, new_digest, packed_prefix, prefix_keys, update_prefix
 
 DEFAULT_MAX_QUERY_CUTS = 512
 Signature = tuple[tuple[int, bytes], ...]
@@ -70,31 +69,41 @@ def _hint_cuts(contract, length):
     }
 
 
-def prefix_keys_with_inflight(tokens, cuts, namespace, contract, *, trusted_token_ids=False):
+def prefix_keys_with_inflight(
+    tokens, cuts, namespace, contract, *, trusted_token_ids=False, deadline_ns=None
+):
     """Build the usual directory keys and private full SHA-256 hints in one pass.
 
     Observed directory depths can be empty at cold start. The hint cuts come
     entirely from the engine contract and stay outside the directory lookup.
     """
-    hints = _hint_cuts(contract, len(tokens))
+    optional = deadline_ns is None or time.perf_counter_ns() < deadline_ns
+    hints = _hint_cuts(contract, len(tokens)) if optional else {}
     if not hints:
         return prefix_keys(tokens, cuts, namespace, trusted_token_ids=trusted_token_ids), ()
     requested = {cut for cut in cuts if cut <= len(tokens)}
     positions = sorted(requested.union(hints))
     limit = positions[-1]
-    packed = memoryview(
-        struct.pack(f"<{limit}I", *tokens[:limit]) if trusted_token_ids else token_bytes(tokens[:limit])
-    )
+    packed = packed_prefix(tokens, limit, trusted_token_ids=trusted_token_ids)
     state = new_digest(namespace)
     previous, keys, signature = 0, {}, []
     for cut in positions:
-        state.update(packed[previous * 4 : cut * 4])
+        # Never return a partial private signature. Directory cuts remain
+        # mandatory even if the optional deadline passes during packing/hash.
+        if hints and deadline_ns is not None and time.perf_counter_ns() >= deadline_ns:
+            hints.clear()
+            signature.clear()
+        if not hints and cut not in requested:
+            continue
+        update_prefix(state, packed, previous, cut)
         digest = state.digest()
         if cut in requested:
             keys[cut] = int.from_bytes(digest[:8], "little") & KEY_MASK
         if cut in hints:
             signature.append((hints[cut], digest))
         previous = cut
+    if signature and deadline_ns is not None and time.perf_counter_ns() >= deadline_ns:
+        return keys, ()
     return keys, tuple(signature)
 
 
@@ -136,11 +145,10 @@ class InflightPrefixes:
             return
         _, rank, signature = entry
         index = self._by_rank[rank]
-        for key in signature:
-            owners = index[key]
-            del owners[request_id]
-            if not owners:
-                del index[key]
+        owners = index[signature[0]]
+        del owners[request_id]
+        if not owners:
+            del index[signature[0]]
         self._size -= len(signature)
 
     def _expire(self, now):
@@ -161,48 +169,62 @@ class InflightPrefixes:
         while self._size + len(signature) > self.max_keys:
             self.remove(next(iter(self._requests)))
         self._requests[request_id] = now + self.ttl_s, rank, signature
-        index = self._by_rank[rank]
-        for key in signature:
-            index.setdefault(key, OrderedDict())[request_id] = None
+        # The full signature is already retained once. Index its first
+        # cumulative digest only, avoiding a separate owner map at every cut.
+        self._by_rank[rank].setdefault(signature[0], {})[request_id] = None
         self._size += len(signature)
 
-    def best_progress(self, rank, signature: Signature, observed_depth):
-        """Maximum *completed* common depth across producers, including shorter matches.
+    def _matches(self, rank, signature, *, improving=False, observed_depth=None):
+        """Search common depths by monotone equality of the cumulative digests.
 
-        All signatures in one generation use the same ordered cuts. Inspect each
-        owner of the first cut once. Cumulative digests make equality monotone.
+        Within one generation every signature starts at the same aligned cut
+        and has the same stride. For a maximum, don't recheck a prefix which
+        cannot improve on a previously returned owner (ties keep the oldest).
         """
         if not signature:
-            return 0
-        best = 0
+            return
+        floor = 0
         for rid in self._by_rank[rank].get(signature[0], ()):
             source = self._requests[rid][2]
-            lo, hi = 0, min(len(source), len(signature))
-            if source[hi - 1][0] <= best:
+            hi = min(len(source), len(signature))
+            if hi <= floor or (floor and signature[floor] != source[floor]):
                 continue
-            limit = observed_depth(rid)
-            if limit <= best:
+            limit = signature[hi - 1][0] if observed_depth is None else observed_depth(rid)
+            if limit < signature[floor][0]:
                 continue
+            lo = floor + 1
             while lo < hi:
                 mid = (lo + hi) // 2
                 if signature[mid][0] <= limit and source[mid] == signature[mid]:
                     lo = mid + 1
                 else:
                     hi = mid
-            if lo:
-                best = max(best, signature[lo - 1][0])
-                if best == signature[-1][0]:
+            yield rid, signature[lo - 1][0]
+            if improving:
+                floor = lo
+                if floor == len(signature):
                     break
+
+    def matching(self, rank, signature: Signature):
+        """Yield each matching producer once, with its deepest aligned common cut."""
+        self._expire(time.monotonic())
+        yield from self._matches(rank, signature)
+
+    def best_progress(self, rank, signature: Signature, observed_depth):
+        """Maximum completed common depth, including shorter matches."""
+        self._expire(time.monotonic())
+        best = 0
+        for _, depth in self._matches(rank, signature, improving=True, observed_depth=observed_depth):
+            best = depth
         return best
 
     def lookup(self, signature: Signature) -> list[tuple[str, int] | None]:
         """Return each rank's deepest producer, preferring earlier dispatch on ties."""
         self._expire(time.monotonic())
         result = [None] * len(self._by_rank)
-        for rank, index in enumerate(self._by_rank):
-            if index:
-                for key in reversed(signature):
-                    if owners := index.get(key):
-                        result[rank] = next(iter(owners)), key[0]
-                        break
+        if signature:
+            for rank, index in enumerate(self._by_rank):
+                if signature[0] in index:
+                    for match in self._matches(rank, signature, improving=True):
+                        result[rank] = match
         return result

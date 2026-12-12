@@ -5,6 +5,7 @@ import importlib
 import struct
 import sys
 import time
+from array import array
 from collections import Counter
 from pathlib import Path
 
@@ -29,6 +30,35 @@ def digest_key(digest) -> int:
     return int.from_bytes(digest.digest()[:8], "little") & KEY_MASK
 
 
+def packed_prefix(tokens, limit, *, trusted_token_ids):
+    """Short-lived little-endian uint32 view over exactly the requested prefix."""
+    parts = tokens if limit == len(tokens) else tokens[:limit]
+    if not trusted_token_ids:
+        return memoryview(token_bytes(parts))
+    # vLLM supplies a list of rendered uint32 IDs. Native array conversion
+    # checks their range/type without building a positional argument tuple.
+    if isinstance(parts, list) and array("I").itemsize == 4:
+        packed = array("I", parts)
+        if sys.byteorder != "little":
+            packed.byteswap()
+        return memoryview(packed).cast("B")
+    return memoryview(struct.pack(f"<{limit}I", *parts))
+
+
+# CPython's hashlib can release the GIL on each update of >= 2048 bytes.
+# Keep API-loop handoffs bounded on long prompts. Chunk boundaries do not
+# affect SHA-256, and memoryview slices never copy the packed token buffer.
+_HASH_CHUNK_BYTES = 31 * 64
+
+
+def update_prefix(state, packed, previous, cut):
+    start, end = previous * 4, cut * 4
+    while end - start > _HASH_CHUNK_BYTES:
+        state.update(packed[start : start + _HASH_CHUNK_BYTES])
+        start += _HASH_CHUNK_BYTES
+    state.update(packed[start:end])
+
+
 def prefix_keys(
     tokens: list[int], cuts: list[int], namespace: str, *, trusted_token_ids: bool = False
 ) -> dict[int, int]:
@@ -37,21 +67,19 @@ def prefix_keys(
     previous = 0
     packed = None
     if trusted_token_ids:
-        # Only the API's already-rendered vLLM uint32 token list takes this path.
-        # struct still checks range/type in C; do not repeat the Python validation
-        # loop for every request. No prompt or digest is retained across requests.
         limit = 0
         for cut in cuts:
             if cut > len(tokens):
                 break
             limit = max(limit, cut)
-        packed = memoryview(struct.pack(f"<{limit}I", *tokens[:limit]))
+        packed = packed_prefix(tokens, limit, trusted_token_ids=True)
     for cut in cuts:
         if cut > len(tokens):
             break
-        state.update(
-            packed[previous * 4 : cut * 4] if packed is not None else token_bytes(tokens[previous:cut])
-        )
+        if packed is not None:
+            update_prefix(state, packed, previous, cut)
+        else:
+            state.update(token_bytes(tokens[previous:cut]))
         keys[cut] = digest_key(state)
         previous = cut
     return keys

@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 if [[ $# != 1 && $# != 3 ]]; then
-    echo 'usage: bash scripts/start_store_v3.sh NEW_RUN [AISBENCH_DIR HIT50_DATASET]' >&2
+    echo 'usage: bash scripts/start_store_v3.sh NEW_RUN [AISBENCH_DIR V3_DATASET]' >&2
     exit 2
 fi
 export RUN
@@ -17,9 +17,10 @@ if [[ -n "$(ls -A "$RUN")" ]]; then
 fi
 if [[ $# == 3 ]]; then
     test -s "$2/aisbench_test.py" && test -s "$2/config.py" && test -s "$3" || {
-        echo '请检查 AISBench 客户端和 hit50 数据集路径' >&2
+        echo '请检查 AISBench 客户端和 v3 数据集路径' >&2
         exit 1
     }
+    bash scripts/bench_store_hit50.sh --check-dataset "$3"
 fi
 if curl --noproxy '*' -s --max-time 2 http://127.0.0.1:8811/health >/dev/null; then
     echo '8811 已有 HTTP 服务，本次未启动或停止任何服务。' >&2

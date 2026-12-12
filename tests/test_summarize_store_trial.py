@@ -2,6 +2,8 @@
 
 import importlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -192,3 +194,161 @@ def test_runner_exit_version_and_concurrency_are_verified(trial, tmp_path):
     (tmp_path / "commit.txt").write_text("ffbbffb")
     ok, text = trial.summarize(tmp_path, 2, 5, commit="abcdef0", expected_concurrency=64)
     assert not ok and "退出异常" in text and "提交号不同" in text and "实际并发" in text
+
+
+def test_tail_summary_separates_elapsed_over_budget_from_actual_fallbacks(trial):
+    windows = []
+    for i, reason in enumerate(("hash_budget", "selection_budget", "hint_budget")):
+        windows.append(
+            dict(
+                shadow_us=11000 + i * 1000,
+                timing_us=dict(
+                    identity=8000 + i * 1000,
+                    index_and_holder_scan=1000,
+                    queue_and_score=1500,
+                    eligibility_and_guards=500,
+                ),
+                decision=dict(store=dict(optional_skipped=reason)),
+            )
+        )
+    report = dict(routing=dict(fallback_reasons=dict(time_budget=1)), selection_us=dict(p99=12980))
+    text = "\n".join(trial.timing_lines(windows, dict(active_options=dict(budget_ms=10)), report))
+    assert "超预算/回退 3/1" in text and "跳过哈希/评分/P1 1/1/1" in text
+    assert "9.98/1.00/1.50/0.50" in text
+    assert "#3 13.00 [10.00/1.00/1.50/0.50]" in text and "#1 " not in text
+
+
+def test_final_rank_not_recommendation_controls_attribution(trial):
+    requests, finished = [], {}
+    for i, (reason, mode, actual, stage) in enumerate(
+        (
+            ("decode", "active", 1, None),
+            ("decode", "active", 2, "predicted"),
+            ("capacity", "native", 1, None),
+            ("capacity", "active", 1, None),
+            ("same", "native", 2, "observed"),
+            ("same", "active", 2, "observed"),
+        )
+    ):
+        d, _, f = events(i + 1, 0)
+        d.update(dispatch_rank=actual, routing_mode=mode)
+        store = d["decision"]["store"]
+        store["joint"] = dict(original_rank=0, rank=1, reason=reason)
+        store["capacity"] = dict(spare_blocks=[50, i - 1, None])
+        store["inflight_prefix"] = dict(
+            candidate_rank=2,
+            shared_tokens_hint=30,
+            reason="waiting",
+            progress_tokens=5 if stage == "observed" else 0,
+            stage=stage,
+            applied=bool(stage),
+        )
+        requests.append(d)
+        finished[d["request_id"]] = f
+    text = "\n".join(trial.admission_lines(requests, finished, {}))
+    assert "Decode 最终采用/提议 1/2，容量 1/2" in text
+    assert "余量为负/有估算 1/3" in text
+    assert "6/2/3/2/2/2" in text and "采用/机会 1/1、1/2" in text
+    assert "等待/缺样本" in text and "6/0/0/0/0/0/0/0/0" in text
+
+
+def test_fail_fast_v3_dataset_selection(trial, tmp_path):
+    wrong = tmp_path / "32k_228" / "gsm8k.jsonl"
+    wrong.parent.mkdir()
+    wrong.write_text("{}\n" * 233)
+    with pytest.raises(ValueError, match="228"):
+        trial.dataset_spec(wrong)
+    wrong.write_text("{}\n" * 227 + "\n")
+    with pytest.raises(ValueError, match="228"):
+        trial.dataset_spec(wrong)
+    with pytest.raises(ValueError, match="数量"):
+        trial.dataset_spec(tmp_path / "status.json")
+    assert not trial.summarize(tmp_path, 2, 5, dataset_label="hit30")[0]
+
+
+@pytest.mark.parametrize(
+    "name,folder,expected",
+    [
+        ("hit80", "32k_228", 228),
+        ("hit50", "32k_233_hit50_mean20", 233),
+        ("hit30", "32k_190_hit30_mean20", 190),
+    ],
+)
+def test_single_bench_command_uses_actual_dataset_and_keeps_client_clean(tmp_path, name, folder, expected):
+    runner = Path(__file__).resolve().parents[1] / "scripts" / "bench_store_hit50.sh"
+    ds = tmp_path / folder / "gsm8k.jsonl"
+    ds.parent.mkdir()
+    ds.write_text("\n".join(["{}"] * expected))  # No trailing newline.
+    tools, run, client, out = [tmp_path / k for k in ("tools", "run", "AIS copy", "results")]
+    for path in (tools, run, client):
+        path.mkdir()
+
+    # No live inference, external service calls, sleep, or changes to a deployed runner.
+    def stub(name, source):
+        dst = tools / name
+        dst.write_text("#!/bin/sh\nset -eu\n" + source + "\n")
+        dst.chmod(0o755)
+
+    stub("curl", "echo sample")
+    stub("sleep", 'test "$1" = 30')
+    stub("git", "echo abcdef0")
+    stub(
+        "timeout",
+        """echo "$@" > "$TMP_TOOLS/test.args"
+echo 'result' >> aisbench_result.csv
+echo 'fake AISBench'
+""",
+    )
+    stub(
+        "python",
+        """case "$1" in
+    -) exec "$REAL_PYTHON" "$@" ;;
+    scripts/check_store_service.py) exit 0 ;;
+    scripts/audit_store_routing.py) echo "$@" > "$TMP_TOOLS/audit.args"; echo '{}' ;;
+    scripts/summarize_store_trial.py) echo "$@" > "$TMP_TOOLS/summary.args"; echo OK ;;
+    *) exit 1 ;;
+esac""",
+    )
+    env = dict(
+        os.environ,
+        PATH=str(tools) + os.pathsep + os.environ["PATH"],
+        REAL_PYTHON=sys.executable,
+        KVCOMPASS_TRIAL_OUTPUT_BASE=str(out),
+        TMP_TOOLS=str(tools),
+    )
+    env["PYTHONPATH"] = str(runner.parents[1] / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    startup_status = {"inflight_producers": 0, "store_confidence": {"pool_verified": True}}
+    (run / "commit.txt").write_text("abcdef0")
+    (run / "status.json").write_text(json.dumps(startup_status))
+    for p in ("vllm.log", "execution-reference.json", "execution-verified.json", "journal.jsonl"):
+        (run / p).touch()
+    (client / "config.py").write_text('OUTPUT_DIR = "original"\n')
+    (client / "aisbench_test.py").write_text("# fake")
+    before = {p: p.read_bytes() for p in client.iterdir()}
+
+    def invoke(*args):
+        return subprocess.run(["bash", runner, *args], env=env, capture_output=True, text=True, timeout=12)
+
+    assert invoke("--check-dataset", ds).stdout.strip() == f"{name} {expected}"
+    result = invoke(run, client, ds)
+    assert result.returncode == 0, result.stderr
+    assert (tools / "test.args").read_text().strip() == (
+        f"4500 python aisbench_test.py --test_type stream --dataset {ds.resolve()} "
+        "--concurrency 64 --output_len 512 --dp 4 --npu_num 8"
+    )
+    for script in ("summary", "audit"):
+        command = (tools / f"{script}.args").read_text()
+        assert f"--expected-requests {expected}" in command and "--output-tokens 512" in command
+    assert f"--dataset-label {name}" in (tools / "summary.args").read_text()
+    assert len(list(out.glob(f"{name}_adaptive.*"))) == 1
+    assert before == {p: p.read_bytes() for p in client.iterdir()}
+    assert (run / "evidence.tgz").is_file() and (run / "summary.txt").read_text() == "OK\n"
+    assert invoke(run, client, ds).returncode != 0
+
+
+def test_partial_hit_does_not_validate_a_deeper_forecast(trial):
+    d, _, f = events(1, 0)
+    hint = d["decision"]["store"]["inflight_prefix"]
+    hint.update(stage="predicted", predicted_tokens=40, progress_tokens=0)
+    text = "\n".join(trial.admission_lines([d], {d["request_id"]: f}, {}))
+    assert "覆盖预测长度 HBM/任意层/总数 0/0/1" in text
