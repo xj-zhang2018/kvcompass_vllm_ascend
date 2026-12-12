@@ -58,9 +58,26 @@ def native_lb_view(client, vllm_abi=None, counts=None):
 def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
     """Require relative cache gain; optionally bound the override's request occupancy."""
     cfg = policy.cfg
+    rank = decision.rank
+    if (
+        not cfg.affinity_admission_enabled
+        and native_view is not None
+        and decision.store
+        and "decode_ms" in decision.store
+        and not any(decision.matches)
+    ):
+        # With no KV advantage, avoid concentrating cold work on a replica
+        # that is already busier and has no compensating decode advantage.
+        native = native_view["rank"]
+        decode = decision.store["decode_ms"]
+        if (
+            native_view["scores"][rank] > native_view["scores"][native]
+            and decode[rank] >= decode[native]
+            and time.monotonic() >= policy.unhealthy_until[native]
+        ):
+            return "cold_native_pressure", dict(candidate_rank=rank, native_rank=native)
     if not cfg.affinity_admission_enabled:
         return None, None
-    rank = decision.rank
     effective = [b * m for b, m in zip(decision.effective_belief, decision.matches)]
     if cfg.ssd_enabled:
         # Two replicas can reuse the same prefix but require different I/O for it.

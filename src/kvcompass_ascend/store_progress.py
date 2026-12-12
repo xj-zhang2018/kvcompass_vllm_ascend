@@ -21,12 +21,26 @@ class StoreProgress:
         self.previous_step = set()
         self.previous_time = None
         self.step_ms = None
+        self.allocation_pending = False
+
+    def unchanged_decode(self, output):
+        scheduled = getattr(output, "num_scheduled_tokens", None)
+        return (
+            bool(scheduled)
+            and not self.allocation_pending
+            and self.decoding.issuperset(scheduled)
+            and not getattr(output, "scheduled_new_reqs", None)
+            and not getattr(output, "preempted_req_ids", None)
+            and not getattr(output, "finished_req_ids", None)
+            and not getattr(getattr(output, "scheduled_cached_reqs", None), "resumed_req_ids", None)
+        )
 
     def allocated(self, request, tokens):
         # Successful native allocation gives the external suffix only. num_computed_tokens
         # also includes local hits, and prefill_stats can be absent or from a prior admission.
         rid = getattr(request, "request_id", None)
         if isinstance(rid, str) and type(tokens) is int and tokens > 0:
+            self.allocation_pending = True
             self.receives[rid] = _Receive(tokens, getattr(request, "num_preemptions", 0), time.monotonic())
 
     def _observe_step(self, scheduled, now):
@@ -119,6 +133,7 @@ class StoreProgress:
                 )
             )
         self.decoding = decoding
+        self.allocation_pending = False
         if not decoding:
             self.previous_step.clear()
             self.step_ms = None

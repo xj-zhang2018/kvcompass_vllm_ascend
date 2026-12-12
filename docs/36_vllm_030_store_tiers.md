@@ -115,14 +115,46 @@ python scripts/check_store_service.py --config "$WORK/active.json" --run "$RUN" 
 
 阶段模型按请求 ID 对齐 API 预留与引擎进度。排队估计取剩余计算与异步回载工作的较大值，再加上解码压力，并保留原生在途量和指标下界。解码压力按序列数与上下文长度各半估算，使用连续纯 Decode 步间隔估算每序列代价，按排队 Prefill 所需批次数折算。缺失或过期的进度使用 API 预留，缓存目录失效仍走原生回退。
 
-每种介质的价格为校准 γ 乘以 `1 + a × W/(W+N)`。W 为同池已预留或正在回载的相应介质 token 当量，N 为本次预计从该介质回载的量。没有竞争时使用原价。a 初值为 1，范围为 0 至 2。仅对单一预测介质、外部长度吻合、存在竞争且无抢占的成功接收反馈更新一次。观测从异步分配成功到主机收到完成通知，包含调度与通知延迟。介质归属来自目录预测，实际 DRAM 和 SSD 物理读取请对照 MemCache 的计数器增量。
+每种介质的价格为校准 γ 乘以 `1 + a × W/(W+N)`。W 为同池已预留或正在回载的相应介质 token 当量，N 为本次预计从该介质回载的量。没有竞争时使用原价。a 初值为 0，范围为 0 至 2。没有对应介质的有效反馈时保留该介质的实测校准价。仅对单一预测介质、外部长度吻合、存在竞争且无抢占的成功接收反馈更新一次。观测从异步分配成功到主机收到完成通知，包含调度与通知延迟。介质归属来自目录预测，实际 DRAM 和 SSD 物理读取请对照 MemCache 的计数器增量。
+
+在 phases 和 adaptive 模式下，所有实例都没有可复用前缀、候选实例的原生负载更高且 Decode 压力没有优势时，保留原生路由，记录为 `cold_native_pressure`。明确配置的其他准入策略仍按原策略执行。
+
+### 复用上一次 KVCompass 的实机参数
+
+主模型执行模式与 MTP 草稿模型的 `enforce_eager` 分开核验。旧版 16 GB v3 KVCompass 的主模型使用 `FULL_DECODE_ONLY` 和 35 个捕获尺寸，MTP 使用 3 个草稿 token、草稿 eager。不要将 MTP 的 eager 设置复制到 `EXECUTION_MODE`。同一次 v3 的 offonly 有独立的 RoPE、媒体缓存及 CPU 绑定参数。复现 KVCompass 时以该臂本身的 bootstrap 和正式服务记录为准。
+
+`KVCOMPASS_STORE_REFERENCE_LOG` 是可选的启动校验。它从用户指定的同一服务日志中读取模型别名、执行模式、图捕获尺寸、MTP、DP/TP、设备清单、批预算等已识别的设置。模型路径和两份 MMC 配置仍由部署环境提供。已有配置与参考冲突时提前报错。该功能适用于本次单机 0.30 非量化 MTP 配置，未指定参考日志时保留原启动入口。参考模式不能再追加任意 vLLM 参数。它不执行日志内的命令，不清理缓存，也不修改校准文件。
+
+在原服务环境导出 MODEL_PATH、MMC_LOCAL_CONFIG_PATH、MMC_META_CONFIG_PATH、PYTHONHASHSEED 和 WORK 后运行。WORK 是同池校准目录。验证器读取该目录中 bootstrap/vllm.log 和 active.json。若同时保留了正式服务的启动日志，可以在第一条 Python 命令末尾附加 `--compare "$OLD_RUN/vllm.log"`。对照不一致时先核对差异字段，不要手改契约中的块数来绕过保护。
+
+```bash
+export KVCOMPASS_STORE_REFERENCE_LOG="$WORK/bootstrap/vllm.log"
+python scripts/store_reference.py --reference "$KVCOMPASS_STORE_REFERENCE_LOG" \
+    --check-env --config "$WORK/active.json"
+export KVCOMPASS_STORE_ROUTING=adaptive
+export RUN=$(mktemp -d "$WORK/active.XXXXXXXX")
+setsid python scripts/serve_store_tiers.py active --config "$WORK/active.json" --run "$RUN" \
+    >"$RUN/vllm.log" 2>&1 </dev/null &
+echo "$!" >"$RUN/service.pid"
+python scripts/check_store_service.py --config "$WORK/active.json" --run "$RUN" \
+    --expect-routing "$KVCOMPASS_STORE_ROUTING" --before-benchmark
+```
+
+`--before-benchmark` 校验 readiness、真实进程的执行模式、每个 DP 的图模式及 MTP、KV 块数、模型和健康状态，成功写入 execution-verified.json。压测前不会注入额外推理请求。需要真实路由探测时去掉该参数，成功的非指定 rank 探测请求记入 service-probes.jsonl，审计逐条匹配其进程、配置、请求 ID 与派发时间。
+
+### 外池刷新与恢复
+
+每轮从启动时间计算刷新间隔。预计串行扫描不能在剩余有效期内完成时，每个实例至多同时进行两次只读批查询。`KVCOMPASS_MMC_QUERY_CONCURRENCY=1` 可限制为串行。刷新必须整轮完成并重新核验，TTL 仍从扫描开始计算。每个缓存组按父块到子块发布，按反向顺序撤销。
+
+仅在已验证的同一引擎上，增量轮询发生暂时超时或目录过期时暂停该 rank 的证据，等待新鲜的目录和连续版本补齐。暂停期间不可用于主动路由。引擎重启、增量缺口、契约冲突和 connector 报告无效块仍按原保护处理。审计中的 `engine_state.failed_attempts_by_rank` 计入全部失败尝试，`epoch_invalidations` 区分暂停与清空，`engine_state.tier_refresh_by_rank` 记录最近一次可用的刷新耗时、批数、并行度和过期次数。
 
 ### 在已有业务测试后验收
 
-等本轮请求完成且 journal 已刷出后运行。每个 RUN 对应一个服务进程。以下示例对应 hit50 一轮 233 个请求，按实际输入行数和请求输出上限修改过滤参数。省略两个可选参数可分析全部未指定 rank 的请求。
+等本轮请求完成且 journal 已刷出后运行。每个 RUN 对应一个服务进程，AISBENCH_LOG 指向同一轮 aisbench.stdout.log。以下示例对应 hit50 的 233 个业务请求。AISBench 的预热请求本身也使用 512 个输出 token，审计按预热与业务的时间窗口及成功数进行交叉核验。日志按本次实机的 UTC 解释，其他时区可指定 `--aisbench-timezone Asia/Shanghai`。没有 AISBench 预热的其他测试可以省略 `--aisbench-log`。
 
 ```bash
-python scripts/audit_store_routing.py --run "$RUN" --output-tokens 512 --expected-requests 233 \
+python scripts/audit_store_routing.py --run "$RUN" --aisbench-log "$AISBENCH_LOG" \
+    --output-tokens 512 --expected-requests 233 \
     > "$RUN/routing-audit.json"
 cat "$RUN/routing-audit.json"
 ```

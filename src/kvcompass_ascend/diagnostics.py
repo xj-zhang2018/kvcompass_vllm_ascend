@@ -80,7 +80,17 @@ class InspectAsyncScheduler(AsyncScheduler):
             hit_alignment = getattr(coordinator, "_cache_hit_alignment_tokens", None)
             if hit_alignment is None and len(groups) == 1:
                 hit_alignment = getattr(coordinator, "block_size", None)
+        speculative = getattr(self.vllm_config, "speculative_config", None)
+        compilation = getattr(self.vllm_config, "compilation_config", None)
+        graph = getattr(compilation, "cudagraph_mode", None)
         record = {
+            # Performance provenance is separate from the cache layout contract.
+            "execution": {
+                "enforce_eager": getattr(self.vllm_config.model_config, "enforce_eager", None),
+                "cudagraph_mode": str(graph).rsplit(".", 1)[-1] if graph is not None else None,
+                "speculative_enforce_eager": getattr(speculative, "enforce_eager", None),
+                "num_speculative_tokens": getattr(speculative, "num_speculative_tokens", None),
+            },
             "vllm_version": vllm_version,
             "vllm_abi": "0.23.0" if legacy else None,
             "engine_epoch": uuid.uuid4().hex,

@@ -23,6 +23,31 @@ from .index import NONE, ExactIndex, token_bytes
 LOG = logging.getLogger(__name__)
 
 
+class TierUnavailable(ValueError):
+    """The external directory is temporarily unavailable. No updates were applied."""
+
+
+def failure_kind(exc):
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, zmq.ZMQError):
+        return "transport"
+    for needle, label in (
+        ("tier_evidence_stale", "tier_evidence_stale"),
+        ("invalid blocks during KV receive", "connector_invalid_blocks"),
+        ("revision_gap", "revision_gap"),
+        ("revision is not contiguous", "revision_gap"),
+        ("epoch_changed", "epoch_changed"),
+        ("engine epoch changed", "epoch_changed"),
+        ("snapshot", "snapshot_error"),
+        ("capacity exceeded", "capacity"),
+        ("token budget exceeded", "capacity"),
+    ):
+        if needle in str(exc):
+            return label
+    return type(exc).__name__
+
+
 class StateClient:
     def __init__(self, cfg, rank):
         self.cfg, self.rank = cfg, rank
@@ -48,6 +73,15 @@ class StateClient:
             payload = await asyncio.wait_for(self.socket.recv(), self.cfg.engine_state_timeout_s)
             response = msgpack.unpackb(payload, raw=False)
             if (
+                isinstance(response, dict)
+                and response.get("schema") == SCHEMA
+                and response.get("rank") == self.rank
+                and response.get("engine_epoch") == body.get("epoch")
+                and response.get("error") == "tier_evidence_stale"
+                and body.get("op") == "poll"
+            ):
+                raise TierUnavailable("tier_evidence_stale")
+            if (
                 not isinstance(response, dict)
                 or response.get("schema") != SCHEMA
                 or response.get("rank") != self.rank
@@ -64,6 +98,9 @@ class StateClient:
             if body.get("epoch") not in (None, response["engine_epoch"]):
                 raise ValueError("engine epoch changed")
             return response
+        except TierUnavailable:
+            # The REQ/REP exchange completed. The connection is still usable.
+            raise
         except BaseException:
             self.reset()
             raise
@@ -117,7 +154,7 @@ class EngineStateSubscriber:
         self.client = client or StateClient(cfg, rank)
         self.on_progress = on_progress
         self.epoch, self.revision = None, -1
-        self.contract = None
+        self.contract = self.layout_sha256 = self.execution = None
 
     def verify(self, response):
         contract = response["contract"]
@@ -140,10 +177,13 @@ class EngineStateSubscriber:
                     f"{contract_difference(state.contract, contract)}"
                 )
         self.contract, self.epoch = contract, response["engine_epoch"]
+        self.layout_sha256 = response["contract_sha256"]
+        self.execution = response.get("execution")
 
     def bind(self, state):
         state.layout_verified = True
         state.engine_epoch = self.epoch
+        state.execution = self.execution
         state.contract = self.contract
         state.coverage = "complete"
         state.recovering = True
@@ -177,7 +217,8 @@ class EngineStateSubscriber:
             raise ValueError("engine watermark not reached")
 
     async def restore(self):
-        if self.discovery.ranks[self.rank].error_kind != "contract_mismatch":
+        state = self.discovery.ranks[self.rank]
+        if not state.recovering or state.layout_verified or state.nodes:
             self.discovery.clear_rank(self.rank, "engine_state_bootstrap")
         hello = await self.client.call({"op": "hello"})
         self.verify(hello)
@@ -222,7 +263,7 @@ class EngineStateSubscriber:
                 dict(
                     response.get("progress") or {"available": False, "reason": "no progress sample"},
                     engine_epoch=self.epoch,
-                    layout_sha256=contract_digest(self.contract),
+                    layout_sha256=self.layout_sha256,
                     registry=response.get("registry"),
                     received_monotonic=time.monotonic(),
                     revision=self.revision,
@@ -240,7 +281,31 @@ class EngineStateSubscriber:
         )
 
     async def poll(self):
-        response = await self.client.call(dict(op="poll", epoch=self.epoch, after=self.revision))
+        try:
+            response = await self.client.call(dict(op="poll", epoch=self.epoch, after=self.revision))
+            if response["engine_epoch"] != self.epoch:
+                raise ValueError("engine epoch changed")
+            deadline = response.get("tier_valid_until")
+            if (
+                self.cfg.ssd_enabled
+                and type(deadline) in (int, float)
+                and math.isfinite(deadline)
+                and 0 < deadline <= time.monotonic()
+            ):
+                raise TierUnavailable("tier_evidence_stale")
+        except (TierUnavailable, TimeoutError) as exc:
+            state = self.discovery.ranks[self.rank]
+            if not (self.cfg.ssd_enabled and state.layout_verified and state.engine_epoch == self.epoch):
+                raise
+            # Safe only before applying any updates. Stay unavailable until a fresh
+            # lease, the same epoch and every intervening revision are verified.
+            kind = failure_kind(exc)
+            self.discovery.state_failures[self.rank][kind] += 1
+            if state.error_kind != kind:
+                self.discovery.suspend_rank(self.rank, kind)
+                LOG.warning("KVCompass state rank %s: paused (%s)", self.rank, kind)
+            state.error, state.error_kind = type(exc).__name__ + ": " + str(exc), kind
+            return
         if response["updates"]:
             self.discovery.ranks[self.rank].recovering = True
         self.apply_updates(self.discovery, response)
@@ -248,6 +313,10 @@ class EngineStateSubscriber:
             if self.needs_ancestor_snapshot():
                 await self.restore()
             else:
+                state = self.discovery.ranks[self.rank]
+                if state.error_kind:
+                    self.discovery.counters["engine_state_resumed"] += 1
+                    state.error = state.error_kind = None
                 self.discovery.heartbeat(self.rank)
                 self.progress(response)
 
@@ -270,10 +339,17 @@ class EngineStateSubscriber:
                     self.revision = -1
                     await asyncio.sleep(5)
                 except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError, zmq.ZMQError) as exc:
-                    self.discovery.clear_rank(self.rank, "engine_state_error")
-                    self.discovery.ranks[self.rank].error = type(exc).__name__ + ": " + str(exc)
+                    state = self.discovery.ranks[self.rank]
+                    kind = failure_kind(exc)
+                    self.discovery.state_failures[self.rank][kind] += 1
+                    # A sticky EngineCore failure must stay closed. Count every
+                    # failed attempt, but only invalidate the same directory once.
+                    if state.layout_verified or state.error_kind != kind or state.nodes:
+                        self.discovery.clear_rank(self.rank, "engine_state_error", error_kind=kind)
+                        LOG.warning("KVCompass state rank %s: %s", self.rank, exc)
+                    state = self.discovery.ranks[self.rank]
+                    state.error, state.error_kind = type(exc).__name__ + ": " + str(exc), kind
                     self.revision = -1
-                    LOG.warning("KVCompass state rank %s: %s", self.rank, exc)
                     await asyncio.sleep(0.5)
         finally:
             self.client.close()

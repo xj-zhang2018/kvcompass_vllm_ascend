@@ -93,6 +93,274 @@ def test_observer_transitions_clear_recovery_and_capacity():
     assert not observer.fresh()
 
 
+def test_refresh_orders_real_parent_chains_and_expires_the_old_window():
+    # The hash for an endpoint may occur in several groups with different
+    # parents. Registry insertion order is deliberately not a topology.
+    nodes = {}
+    for group, raw, parent in [(0, 2, 1), (1, 3, 1), (0, 1, None), (1, 1, None), (0, 3, 2)]:
+        nodes[group, raw] = dict(group=group, hash=raw, parent=parent, tokens=(raw,))
+    batches = []
+    registry = SimpleNamespace(
+        lock=threading.RLock(), nodes=nodes, clear_generation=0, ingest_tiers=batches.append
+    )
+    observer = StoreTierObserver(
+        registry,
+        lambda node: [f"{node['group']}-{node['hash']}"],
+        lambda keys: {key: {"CPU", "SSD"} for key in keys},
+        limit=len(nodes),
+        period=1,
+        ttl=4,
+    )
+    observer.refresh()
+    observer.refresh()
+    assert batches[1] == []
+    observer.limit = 1
+    observer.refresh()
+    assert set(observer.published) == {(0, 3)}
+    for medium in ("CPU", "SSD"):
+        for group, chain in [(0, [1, 2, 3]), (1, [1, 3])]:
+            for batch, kind, expected in [
+                (batches[0], "BlockStored", chain),
+                (batches[2], "BlockRemoved", [i for i in reversed(chain) if (group, i) != (0, 3)]),
+            ]:
+                assert [
+                    e["block_hashes"][0]
+                    for e in batch
+                    if e["type"] == kind and e["group_idx"] == group and e["medium"] == medium
+                ] == expected
+
+
+def test_full_chain_refresh_propagates_once_per_page(cfg, discovery):
+    from conftest import store
+    from test_tier_routing_cost import enable_tiers
+
+    from kvcompass_ascend.index import DRAM, HBM, NONE
+
+    enable_tiers(cfg)
+    cfg.group_modes = {0: "full"}
+    state = discovery.ranks[0]
+    state.contract = dict(store_hbm_prefix_alignment=2, cache_transfer_granularity=2)
+    depth = 128
+    nodes = {}
+    for raw in range(1, depth + 1):
+        parent = raw - 1 or None
+        nodes[0, raw] = dict(group=0, hash=raw, parent=parent, tokens=(raw, raw))
+        discovery.apply(0, store(hashes=[raw], tokens=[raw, raw], parent=parent))
+
+    class Children(dict):
+        visits = 0
+
+        def get(self, key, default):
+            self.visits += 1
+            return super().get(key, default)
+
+    def publish(events):
+        for event in events:
+            discovery.apply(0, event)
+
+    state.children = Children(state.children)
+    registry = SimpleNamespace(lock=threading.RLock(), nodes=nodes, clear_generation=0, ingest_tiers=publish)
+    observer = StoreTierObserver(
+        registry,
+        lambda node: [str(node["hash"])],
+        lambda keys: {k: media for k in keys},
+        limit=depth,
+        period=1,
+        ttl=4,
+    )
+    for media, tier in [({"CPU"}, DRAM), (set(), NONE)]:
+        state.children.visits = 0
+        observer.refresh()
+        assert state.children.visits == depth
+        assert all(node.effective_tier == HBM and node.external_tier == tier for node in state.nodes.values())
+
+
+def test_refresh_rechecks_descriptors_and_ttl_after_preparing_shards(monkeypatch):
+    from kvcompass_ascend import store_tiers
+
+    clock = SimpleNamespace(now=1.0)
+    monkeypatch.setattr(store_tiers, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    node = dict(group=0, hash=b"x", parent=None, tokens=(1, 2))
+    nodes = {(0, "x"): node}
+    batches = []
+    registry = SimpleNamespace(
+        lock=threading.Lock(), nodes=nodes, clear_generation=0, ingest_tiers=batches.append
+    )
+    observer = StoreTierObserver(
+        registry, lambda n: ["x"], lambda keys: {"x": {"CPU"}}, limit=1, period=1, ttl=4
+    )
+    observer.refresh()
+
+    def replace_during_preparation(shards):
+        assert not registry.lock.locked()
+        nodes[0, "x"] = dict(node, parent=b"y")
+        return {"SSD"}
+
+    monkeypatch.setattr(store_tiers, "_block_media", replace_during_preparation)
+    observer.refresh()
+    assert [(e["type"], e["medium"]) for e in batches[-1]] == [("BlockRemoved", "CPU")]
+    assert observer.published == observer.shards == {}
+
+    def expire_during_preparation(shards):
+        clock.now += observer.ttl
+        return {"CPU"}
+
+    monkeypatch.setattr(store_tiers, "_block_media", expire_during_preparation)
+    with pytest.raises(TimeoutError, match="expired"):
+        observer.refresh()
+    assert len(batches) == 2 and not observer.fresh()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_late_refresh_cannot_overwrite_a_newer_commit(fails):
+    nodes = {(0, "x"): dict(group=0, hash=b"x", parent=None, tokens=(1, 2))}
+    batches = []
+    registry = SimpleNamespace(
+        lock=threading.RLock(), nodes=nodes, clear_generation=0, ingest_tiers=batches.append
+    )
+
+    def slow_query(keys):
+        # The second scan finishes before the first scan's reply arrives.
+        observer.query = lambda keys: {"x": {"CPU"}}
+        observer.refresh()
+        if fails:
+            raise TimeoutError
+        return {"x": {"SSD"}}
+
+    observer = StoreTierObserver(registry, lambda n: ["x"], slow_query, limit=1, period=1, ttl=4)
+    if fails:
+        with pytest.raises(TimeoutError):
+            observer.refresh()
+    else:
+        observer.refresh()
+    assert observer.placements(0, "x") == {"CPU": 1}
+    assert len(batches) == 1 and batches[0][0]["medium"] == "CPU"
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_only_a_predicted_expiry_increases_query_concurrency(monkeypatch, max_concurrency):
+    from kvcompass_ascend import store_tiers
+
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(store_tiers, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    nodes = {(0, i): dict(group=0, hash=i, parent=None, tokens=(i,)) for i in range(5)}
+    published = []
+    registry = SimpleNamespace(
+        lock=threading.RLock(), nodes=nodes, clear_generation=0, ingest_tiers=published.append
+    )
+    threads = set()
+    pair = threading.Barrier(2, timeout=2)
+    owner = threading.current_thread()
+
+    def query(keys):
+        assert len(keys) == 1
+        threads.add(threading.current_thread())
+        if threading.current_thread() is owner:
+            # One interval per round. A serial scan takes 5.5s, two lanes take 3.3s.
+            clock.now += 1.1
+        if max_concurrency == 2 and len(published) == 1:
+            if keys[0][0] != "0":  # Two pairs and a final singleton in newest-first order.
+                pair.wait()
+        return {keys[0]: {"CPU"}}
+
+    observer = StoreTierObserver(
+        registry,
+        lambda node: [str(node["hash"]) * 2000],
+        query,
+        limit=5,
+        period=2,
+        ttl=10,
+        max_concurrency=max_concurrency,
+    )
+    observer.refresh()
+    assert len(threads) == 1 and observer.deadline == 20
+    clock.now += 0.1
+    threads.clear()
+    observer.refresh()
+    assert len(threads) == max_concurrency
+    assert observer.deadline == pytest.approx(25.6)
+    assert len(observer.published) == 5 and published[1] == []
+    stats = observer.stats()
+    assert stats["batches"] == 10 and stats["last_batches"] == 5
+    assert stats["last_concurrency"] == max_concurrency
+    assert stats["parallel_refreshes"] == max_concurrency - 1
+    assert stats["ttl_expirations"] == int(max_concurrency == 1)
+    stats["last_concurrency"] = 99
+    assert observer.stats()["last_concurrency"] == max_concurrency
+    observer.refresh()
+    assert observer.stats()["last_concurrency"] == 1
+
+
+@pytest.mark.parametrize("interrupt", ["failure", "clear", "stop"])
+def test_parallel_query_drains_before_discarding_incomplete_evidence(interrupt):
+    nodes = {(0, i): dict(group=0, hash=i, parent=None, tokens=(i,)) for i in range(5)}
+    published = []
+    registry = SimpleNamespace(
+        lock=threading.RLock(), nodes=nodes, clear_generation=0, ingest_tiers=published.append
+    )
+    owner = threading.current_thread()
+    threads = []
+
+    def query(keys):
+        threads.append(threading.current_thread())
+        if threading.current_thread() is not owner:
+            if interrupt == "failure":
+                raise RuntimeError("do not report raw cache keys")
+            if interrupt == "clear":
+                registry.clear_generation += 1
+            if interrupt == "stop":
+                observer.close()
+        return {keys[0]: {"CPU"}}
+
+    observer = StoreTierObserver(
+        registry, lambda node: [str(node["hash"]) * 2000], query, limit=5, period=2, ttl=10
+    )
+    observer._batch_seconds = 3
+    if interrupt == "failure":
+        with pytest.raises(RuntimeError):
+            observer.refresh()
+        assert observer.stats()["last_failure"] == "RuntimeError"
+        assert observer.stats()["failed_refreshes"] == 1
+        assert "cache keys" not in str(observer.stats())
+    else:
+        observer.refresh()
+    assert not observer.fresh() and not published
+    assert len(threads) == 2 and all(thread is owner or not thread.is_alive() for thread in threads)
+
+
+def test_refresh_period_is_start_to_start_with_bounded_backoff(monkeypatch):
+    from kvcompass_ascend import store_tiers
+
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(store_tiers, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    waits = []
+    closed = []
+
+    def wait(delay):
+        waits.append(delay)
+        clock.now += delay
+
+    def query(keys):
+        if len(waits) == 3:
+            raise TimeoutError("temporary")
+        clock.now += (1.25, 6, 6)[len(waits)]
+        return {key: set() for key in keys}
+
+    registry = SimpleNamespace(
+        lock=threading.RLock(), nodes={}, clear_generation=0, ingest_tiers=lambda _: None
+    )
+    observer = StoreTierObserver(registry, lambda _: [], query, limit=1, period=2, ttl=10)
+    observer.stop = SimpleNamespace(is_set=lambda: len(waits) == 4, wait=wait)
+    observer.close_query = lambda: closed.append(True)
+    observer._run()
+    assert waits == pytest.approx([0.75, 0.1, 0.1, 2])
+    assert closed == [True]
+    stats = observer.stats()
+    assert stats["refreshes"] == 4 and stats["published"] == 3 and stats["ttl_expirations"] == 1
+    assert stats["last_failure"] == "TimeoutError"
+    assert stats["max_refresh_ms"] == pytest.approx(6000)
+
+
 def test_v030_terminal_hash_and_physical_tp_pp_keys():
     # Stand-ins for the AscendStore 0.30 metadata serialization API.
     class KeyMetadata:

@@ -9,7 +9,10 @@ import os
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import partial
+from graphlib import TopologicalSorter
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -108,10 +111,26 @@ def _key_batches(keys, max_length=3600):
         yield batch
 
 
+def _parent_first(by_block):
+    """Order just the observed window, without inferring missing ancestors."""
+    # Two groups can end at the same hash but describe different intervals.
+    ids = {(node["group"], node["hash"]): ident for ident, (node, _) in by_block.items()}
+    order = TopologicalSorter()
+    for ident, (node, _) in by_block.items():
+        parent = ids.get((node["group"], node["parent"]))
+        if parent is None:
+            order.add(ident)
+        else:
+            order.add(ident, parent)
+    return order.static_order()
+
+
 class StoreTierObserver:
-    def __init__(self, registry, keys_for, query, *, limit, period, ttl):
+    def __init__(self, registry, keys_for, query, *, limit, period, ttl, max_concurrency=2):
         if limit <= 0 or not (math.isfinite(ttl) and 0 < period < ttl):
             raise ValueError("require positive MMC_MAX_BLOCKS and 0 < MMC_POLL_S < MMC_TTL_S")
+        if type(max_concurrency) is not int or max_concurrency not in (1, 2):
+            raise ValueError("KVCOMPASS_MMC_QUERY_CONCURRENCY must be 1 or 2")
         self.registry = registry
         self.close_query = None
         self.keys_for = keys_for
@@ -121,8 +140,27 @@ class StoreTierObserver:
         self.published = {}
         self.generation = None
         self.shards = {}
+        self._batch_seconds = 0.0
+        self._stats = dict(
+            refreshes=0,
+            published=0,
+            failed_refreshes=0,
+            last_failure=None,
+            last_refresh_ms=0.0,
+            max_refresh_ms=0.0,
+            batches=0,
+            last_batches=0,
+            last_concurrency=1,
+            max_concurrency=max_concurrency,
+            parallel_refreshes=0,
+            ttl_expirations=0,
+        )
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True, name="kvcompass-mmc-tiers")
+
+    def stats(self):
+        """A single writer replaces this flat snapshot. Readers do no I/O."""
+        return self._stats.copy()
 
     def fresh(self):
         return (
@@ -143,10 +181,47 @@ class StoreTierObserver:
         self.stop.set()
 
     def refresh(self):
-        registry = self.registry
         started = time.monotonic()
+        prior = self.published
+        prior_deadline = self.deadline
+        attempt = dict(batches=0, concurrency=1)
+        committed = False
+        failure = None
+        try:
+            committed = self._refresh(started, attempt)
+        except Exception as exc:
+            failure = type(exc).__name__
+            with self.registry.lock:
+                if prior is self.published:
+                    self.deadline = 0.0
+            raise
+        finally:
+            finished = time.monotonic()
+            elapsed = finished - started
+            expired = elapsed >= self.ttl or (prior_deadline > 0 and finished >= prior_deadline)
+            batches, workers = attempt["batches"], attempt["concurrency"]
+            if batches and (committed or elapsed >= self.ttl):
+                self._batch_seconds = elapsed / math.ceil(batches / workers)
+            stats = self.stats()
+            stats["refreshes"] += 1
+            stats["published"] += int(committed)
+            stats["failed_refreshes"] += int(failure is not None)
+            stats["last_failure"] = failure or stats["last_failure"]
+            stats["last_refresh_ms"] = elapsed * 1000
+            stats["max_refresh_ms"] = max(stats["max_refresh_ms"], elapsed * 1000)
+            stats["batches"] += batches
+            stats["last_batches"] = batches
+            stats["last_concurrency"] = workers
+            stats["parallel_refreshes"] += int(workers > 1)
+            stats["ttl_expirations"] += int(expired)
+            self._stats = stats
+
+    def _refresh(self, started, attempt):
+        registry = self.registry
         with registry.lock:
             generation = registry.clear_generation
+            snapshot = self.published
+            previous = snapshot if self.generation == generation else {}
             # Bounded metadata work. An omitted block loses its advisory external claim.
             candidates = list(itertools.islice(reversed(registry.nodes.items()), self.limit))
         by_block = {}
@@ -157,70 +232,110 @@ class StoreTierObserver:
         all_keys = dict.fromkeys(key for _, keys in by_block.values() for key in keys)
         checked = {}
         # Readiness on a cold engine also verifies that the configured MetaService is reachable.
-        for batch in _key_batches(all_keys or ("__kvcompass_metadata_health__",)):
-            if self.stop.is_set() or time.monotonic() >= started + self.ttl:
-                raise TimeoutError("MemCache metadata refresh exceeded TTL")
-            checked.update(self.query(batch))
+        batches = list(_key_batches(all_keys or ("__kvcompass_metadata_health__",)))
+        # Estimate a serial scan against the actual remaining lease. A slow
+        # refresh consumes part of its own TTL. Never renew a partial scan.
+        until = self.deadline if self.generation == generation and self.deadline else started + self.ttl
+        if len(batches) > 1 and self._batch_seconds * len(batches) >= until - time.monotonic():
+            attempt["concurrency"] = self._stats["max_concurrency"]
+        workers = attempt["concurrency"]
+        # The observer handles one request itself. At most one companion GET
+        # is outstanding. Join it on failure or shutdown before closing HTTP.
+        companion = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvcompass-mmc-get")
+            if workers == 2
+            else nullcontext()
+        )
+        with companion as executor:
+            for i in range(0, len(batches), workers):
+                if self.stop.is_set() or generation != registry.clear_generation:
+                    return False
+                if time.monotonic() >= started + self.ttl:
+                    raise TimeoutError("MemCache metadata refresh exceeded TTL")
+                paired = executor is not None and i + 1 < len(batches)
+                attempt["batches"] += 2 if paired else 1
+                if paired:
+                    extra = executor.submit(self.query, batches[i + 1])
+                checked.update(self.query(batches[i]))
+                if paired:
+                    checked.update(extra.result())
+
+        # Registry descriptors are replaced, never mutated in place. Prepare the
+        # shard histograms and deltas outside the lock shared with the scheduler.
+        # Discovery propagates a change to descendants. Publishing a long chain
+        # from its tip would revisit every ready suffix for each earlier page.
+        new, additions, shards = {}, [], {}
+        for ident in _parent_first(by_block):
+            node, keys = by_block[ident]
+            shard_media = [checked[key] for key in keys]
+            shards[ident] = dict(Counter("+".join(sorted(m)) if m else "NONE" for m in shard_media))
+            media = _block_media(shard_media)
+            if not media:
+                continue
+            new[ident] = (node["hash"], media)
+            old = previous.get(ident)
+            for medium in sorted(media - old[1] if old else media):
+                event = dict(
+                    type="BlockStored",
+                    group_idx=node["group"],
+                    medium=medium,
+                    block_hashes=[node["hash"]],
+                    parent_block_hash=node["parent"],
+                    token_ids=node["tokens"],
+                    block_size=len(node["tokens"]),
+                )
+                additions.append((ident, event))
+
         with registry.lock:
+            if self.published is not snapshot:
+                return False  # Another refresh already committed against this snapshot.
             if self.stop.is_set() or generation != registry.clear_generation:
                 self.deadline = 0.0
-                return
-            if time.monotonic() >= started + self.ttl:
-                raise TimeoutError("expired MemCache observation")
-            if self.generation != generation:
-                self.published = {}
-                self.generation = generation
-            new, changes, shards = {}, [], {}
-            for ident, (node, keys) in by_block.items():
+                return False
+            for ident, (node, _) in by_block.items():
                 current = registry.nodes.get(ident)
                 if (
                     current is None
                     or current["tokens"] != node["tokens"]
                     or current["parent"] != node["parent"]
                 ):
-                    continue
-                shard_media = [checked[key] for key in keys]
-                shards[ident] = dict(Counter("+".join(sorted(m)) if m else "NONE" for m in shard_media))
-                media = _block_media(shard_media)
-                if media:
-                    new[ident] = (node["hash"], media)
-                old = self.published.get(ident, (None, set()))[1]
-                for medium in sorted(media - old):
-                    changes.append(
-                        dict(
-                            type="BlockStored",
-                            group_idx=node["group"],
-                            medium=medium,
-                            block_hashes=[node["hash"]],
-                            parent_block_hash=node["parent"],
-                            token_ids=node["tokens"],
-                            block_size=len(node["tokens"]),
-                        )
-                    )
-            for ident, (raw, old) in self.published.items():
-                for medium in sorted(old - new.get(ident, (None, set()))[1]):
+                    new.pop(ident, None)
+                    del shards[ident]
+            changes = [event for ident, event in additions if ident in new]
+            # The last published map retains parent-first order even for
+            # descriptors that just fell out of the observation window.
+            for ident, (raw, old) in reversed(previous.items()):
+                current = new.get(ident)
+                for medium in sorted(old - current[1] if current else old):
                     changes.append(
                         dict(type="BlockRemoved", group_idx=ident[0], medium=medium, block_hashes=[raw])
                     )
+            if time.monotonic() >= started + self.ttl:
+                raise TimeoutError("expired MemCache observation")
             registry.ingest_tiers(changes)
             self.shards = shards
             self.published = new
+            self.generation = generation
             self.deadline = started + self.ttl
+            return True
 
     def _run(self):
         last_error = ""
         while not self.stop.is_set():
+            started = time.monotonic()
             try:
                 self.refresh()
                 last_error = ""
             except Exception as exc:
-                self.deadline = 0.0
                 # Do not log the HTTP request URL (it contains cache keys).
                 error = type(exc).__name__
                 if error != last_error:
                     LOG.warning("MemCache tier metadata unavailable (%s)", error)
                     last_error = error
-            self.stop.wait(self.period)
+            # Period is start-to-start. Do not append a full period to a
+            # successful multi-second scan, or spin after a slow scan or error.
+            remaining = self.period - (time.monotonic() - started)
+            self.stop.wait(self.period if last_error else max(min(0.1, self.period), remaining))
         if self.close_query:
             self.close_query()
 
@@ -302,6 +417,7 @@ def install_store_tier_observer(scheduler, registry):
         limit=limit,
         period=float(os.getenv("KVCOMPASS_MMC_POLL_S", "2")),
         ttl=float(os.getenv("KVCOMPASS_MMC_TTL_S", "10")),
+        max_concurrency=int(os.getenv("KVCOMPASS_MMC_QUERY_CONCURRENCY", "2")),
     )
     # The API may share external evidence only for the same MetaService and physical key space.
     algo = scheduler.vllm_config.cache_config.prefix_caching_hash_algo

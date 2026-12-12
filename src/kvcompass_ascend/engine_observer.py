@@ -93,9 +93,11 @@ def observe_offload_admission(scheduler, registry, progress=None):
             and fields.get("delay_cache_blocks") is not True
         ):
             registry.fail(ValueError("external KV allocation bypassed deferred cache admission"))
+        if progress is None:
+            return allocate(request, num_new_tokens, *args, **kwargs)
         blocks = allocate(request, num_new_tokens, *args, **kwargs)
         external = fields.get("num_external_computed_tokens", 0)
-        if progress is not None and blocks is not None and external and fields.get("delay_cache_blocks"):
+        if blocks is not None and external and fields.get("delay_cache_blocks"):
             progress.allocated(request, external)
         return blocks
 
@@ -234,8 +236,9 @@ def install_engine_state(
                 progress = request_progress(scheduler, retired)
         except Exception as exc:
             progress = dict(available=False, reason=type(exc).__name__ + ": " + str(exc))
-        with registry.lock:
-            registry.progress = progress
+        # Values are detached from scheduler objects. The server reads one
+        # immutable snapshot reference. Never block decode on a tier refresh.
+        registry.progress = progress
 
     take = scheduler.kv_cache_manager.take_events
 
@@ -256,7 +259,12 @@ def install_engine_state(
             except Exception:
                 # Probe logs are best effort. Never change the native output or fail an EngineCore step.
                 pass
-        sample()
+        if store_progress is not None and store_progress.unchanged_decode(result):
+            # Scheduling another round only advances optimistic counters. Do not
+            # rebuild every row twice. Cache admissions are still synchronous.
+            observe_pending()
+        else:
+            sample()
         return result
 
     @wraps(update)

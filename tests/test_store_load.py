@@ -84,7 +84,7 @@ def test_shared_congestion_disappears_on_receive_and_trains_once(cfg, tmp_path, 
     assert concurrent.rank == 1
     assert concurrent.store["external_sources"] == [0, 0]
     assert concurrent.store["pressure"][1][idx] == 0.5
-    assert concurrent.reload_ms[1] == initial.reload_ms[1] * 1.5
+    assert concurrent.reload_ms[1] == initial.reload_ms[1]  # no feedback yet
     state.phases.reserve("b", 1, len(TOKENS), concurrent)
     progress(state, 1, row("b", "loading", 1, external=8))
     assert decide().store["pending_reload_ms"][1] == concurrent.reload_ms[1]
@@ -94,7 +94,9 @@ def test_shared_congestion_disappears_on_receive_and_trains_once(cfg, tmp_path, 
     store = decide().store
     assert store["pending_reload_ms"][1] == 0 and store["prefill_ms"][1] == 1
     assert store["feedback_by_tier"][idx] == 1 and store["feedback_by_tier"][1 - idx] == 0
-    assert 1 < store["excess_by_tier"][idx] <= 2
+    assert store["excess_by_tier"][idx] == pytest.approx(cfg.belief_alpha)
+    assert store["excess_by_tier"][1 - idx] == 0
+    assert decide().reload_ms[1] > initial.reload_ms[1]
     state.phases.release("a")
     assert decide().reload_ms == initial.reload_ms
     state.phases.first_token("b")
@@ -174,6 +176,8 @@ def test_congestion_can_change_rank_without_altering_coverage(cfg, tmp_path, mod
     state = runtime(cfg, tmp_path, mode)
     seed(state.discovery, 0, "CPU")
     seed(state.discovery, 0, "GPU")
+    if mode == "adaptive":
+        state.policy.store_load.extra[0] = 1.0  # already measured DRAM contention
     state.phases.reserve("hot", 0, len(TOKENS))
     state.phases.first_token("hot")
     progress(state, 0, row("hot", "decode", 0, context=13), step_ms=4.5)
@@ -228,5 +232,26 @@ async def test_active_selector_lifecycle_and_audit(cfg, tmp_path, monkeypatch):
     )
     assert report["integrity"]["passed"]
     assert report["coverage"]["cross_rank_selected_with_external_hit"] == 1
-    assert report["coverage"]["adjusted_with_external_hit"] == 1
+    # No async receipt timing in this fixture. An untrained medium stays at fit.
+    assert report["coverage"]["adjusted_with_external_hit"] == 0
     assert report["prediction"]["external"]["mean_absolute_error_tokens"] == 0
+
+
+def test_cold_routing_preserves_native_when_busier_without_decode_advantage(cfg, tmp_path):
+    from kvcompass_ascend.active import affinity_admission
+
+    state = runtime(cfg, tmp_path)
+    decision = state.policy.decide(TOKENS)
+    assert not any(decision.matches)
+    rank, native = decision.rank, 1 - decision.rank
+    view = dict(rank=native, scores=[0, 0])
+    view["scores"][rank] = 2
+    assert affinity_admission(state.policy, decision, view)[0] == "cold_native_pressure"
+    decision.store["decode_ms"][native] = 12
+    assert affinity_admission(state.policy, decision, view)[0] is None
+    decision.store["decode_ms"][native] = 0
+    decision.matches[rank] = 4
+    assert affinity_admission(state.policy, decision, view)[0] is None
+    decision.matches[rank] = 0
+    state.policy.unhealthy_until[native] = time.monotonic() + 10
+    assert affinity_admission(state.policy, decision, view)[0] is None

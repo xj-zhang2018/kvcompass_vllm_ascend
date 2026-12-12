@@ -45,8 +45,9 @@ class StoreLoad:
         self.samples = [None] * cfg.workers
         self.steps = [None] * cfg.workers
         self.generations = [None] * cfg.workers
-        # Per-medium excess delay at saturation, relative to the isolated calibration.
-        self.extra = [1.0, 1.0]
+        # Start at the measured cost. Queue pressure alone is not proof of
+        # slowdown on either medium. Learn an excess only from confirmed receipts.
+        self.extra = [0.0, 0.0]
         self.feedback = [0, 0]
 
     def status(self):
@@ -61,7 +62,7 @@ class StoreLoad:
         if generation != self.generations[rank]:
             self.steps[rank] = None
             if self.generations[rank] is not None:
-                self.extra = [1.0, 1.0]
+                self.extra = [0.0, 0.0]
             self.generations[rank] = generation
         self.samples[rank] = None
         now = time.monotonic()

@@ -63,7 +63,7 @@ class RankEvidence:
         self.recovering = False
         self.recovery_generation = 0
         self.layout_verified = False
-        self.engine_epoch = None
+        self.engine_epoch = self.execution = None
         self.coverage = "legacy-event-suffix"
         self.error = None
         self.error_kind = None
@@ -84,10 +84,11 @@ class Discovery:
         self.require_layout = require_layout
         self.invalidations = [Counter() for _ in range(cfg.workers)]
         self.last_invalidations = [None] * cfg.workers
+        self.state_failures = [Counter() for _ in range(cfg.workers)]
         self.event_hash_observations = [defaultdict(Counter) for _ in range(cfg.workers)]
         self.store_withdrawals = StoreWithdrawals(cfg.max_nodes_per_rank)
 
-    def clear_rank(self, rank: int, reason: str = "clear") -> None:
+    def clear_rank(self, rank: int, reason: str = "clear", *, error_kind=None) -> None:
         state = self.ranks[rank]
         detail = {
             "rank": rank,
@@ -97,6 +98,8 @@ class Discovery:
             "forgotten_nodes": len(state.nodes),
             "last_sync_age_s": max(0, time.monotonic() - state.last_sync) if state.last_sync else None,
         }
+        if error_kind:
+            detail["error_kind"] = error_kind
         for key in state.published:
             self.index.set(key, rank, NONE)
             self._remove_depth(state.key_depths[key])
@@ -105,6 +108,26 @@ class Discovery:
         self.ranks[rank].recovering = True
         self.counters[reason] += 1
         self.invalidations[rank][reason] += 1
+        self.last_invalidations[rank] = detail
+        if self.on_invalidate is not None:
+            self.on_invalidate(detail)
+
+    def suspend_rank(self, rank, error_kind):
+        """Fence all lookups without throwing away a resumable revision cursor."""
+        state = self.ranks[rank]
+        state.recovering = True
+        state.tier_valid_until = 0.0
+        detail = dict(
+            rank=rank,
+            reason="engine_state_suspended",
+            error_kind=error_kind,
+            time=time.time(),
+            forgotten_nodes=0,
+            forgotten_prefixes=0,
+            last_sync_age_s=max(0, time.monotonic() - state.last_sync) if state.last_sync else None,
+        )
+        self.counters["engine_state_suspended"] += 1
+        self.invalidations[rank]["engine_state_suspended"] += 1
         self.last_invalidations[rank] = detail
         if self.on_invalidate is not None:
             self.on_invalidate(detail)
@@ -581,11 +604,13 @@ class Discovery:
                     "metadata_lease_age_s": max(0, now - max(s.reset_at, s.last_sync)),
                     "time_since_reset_s": max(0, now - s.reset_at),
                     "invalidations": dict(self.invalidations[r]),
+                    "state_failures": dict(self.state_failures[r]),
                     "last_invalidation": self.last_invalidations[r],
                     "recovering": s.recovering,
                     "recovery_generation": s.recovery_generation,
                     "layout_verified": s.layout_verified,
                     "engine_epoch": s.engine_epoch,
+                    "execution": s.execution,
                     "coverage": s.coverage,
                     "state_error": s.error,
                     "state_error_kind": s.error_kind,

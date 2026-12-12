@@ -1,10 +1,14 @@
-"""Summarize one store service epoch using the API journal, excluding rank-pinned probes."""
+"""Summarize one store service epoch, excluding pinned requests and verified service checks."""
 
 import argparse
 import json
 import math
+import re
+from bisect import bisect_right
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from analyze_router_log import distribution
 
@@ -30,7 +34,33 @@ def summarize(values):
     return result
 
 
-def join_requests(rows, output_tokens, issues):
+def verified_probe_ids(rows, start, probes):
+    """Only exact journal matches to successful checks in this API epoch can be excluded."""
+    if not probes:
+        return set()
+    dispatches = {row.get("request_id"): row for row in rows if row.get("type") == "dispatch"}
+    ids = set()
+    for probe in probes:
+        rid = probe.get("request_id")
+        dispatch = dispatches.get(rid)
+        client_id = probe.get("client_request_id")
+        if (
+            not dispatch
+            or not rid
+            or rid in ids
+            or not client_id
+            or not any(client_id in str(dispatch.get(k, "")) for k in ("request_id", "external_request_id"))
+            or dispatch.get("explicit_rank") is not None
+            or probe.get("pid") != start["pid"]
+            or probe.get("config_sha256") != start["config_sha256"]
+            or probe.get("dispatch_ns") != dispatch["monotonic_ns"]
+        ):
+            raise ValueError("duplicate or unmatched service probe in this API epoch")
+        ids.add(rid)
+    return ids
+
+
+def join_requests(rows, output_tokens, issues, probe_ids):
     grouped = defaultdict(lambda: defaultdict(list))
     for row in rows:
         if row.get("type") not in ("dispatch", "first_token", "finish"):
@@ -46,7 +76,12 @@ def join_requests(rows, output_tokens, issues):
         dispatch = events["dispatch"][0]
         if dispatch.get("explicit_rank") is not None:
             continue
-        if output_tokens is not None and dispatch.get("requested_output_tokens") != output_tokens:
+        probe = dispatch["request_id"] in probe_ids
+        if (
+            not probe
+            and output_tokens is not None
+            and dispatch.get("requested_output_tokens") != output_tokens
+        ):
             continue
         if len(events["first_token"]) != 1 or len(events["finish"]) != 1:
             issues["missing_or_duplicate_first_or_finish"] += 1
@@ -64,7 +99,72 @@ def join_requests(rows, output_tokens, issues):
         if not all(map(is_count, clocks)) or clocks != sorted(clocks):
             issues["invalid_clocks"] += 1
             continue
-        yield dispatch, first, finish
+        # A missing, duplicated, or failed check must still fail integrity.
+        if not probe:
+            yield dispatch, first, finish
+
+
+def aisbench_evidence(text, zone_name="UTC"):
+    """Require one complete AISBench run with timestamped warmup and business phases."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    zone = timezone.utc if zone_name == "UTC" else ZoneInfo(zone_name)
+
+    def one(pattern):
+        matches = list(re.finditer(pattern, text, re.MULTILINE))
+        if len(matches) != 1:
+            raise ValueError("expected one AISBench run with warmup, inference and request counts")
+        return matches[0]
+
+    def event(message):
+        match = one(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3})\] \[ais_bench\] \[INFO\] " + message)
+        stamp = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S,%f").replace(tzinfo=zone)
+        return stamp.timestamp(), tuple(map(int, match.groups()[1:]))
+
+    def count(name):
+        return int(one(rf"^[│|]\s*{name} Requests\s*[│|]\s*total\s*[│|]\s*(\d+)\s*[│|]")[1])
+
+    begin, _ = event("Start warmup")
+    end, (total, success, failed) = event(
+        r"Warmup finished Total Count: (\d+) Success Count: (\d+) Failed Count: (\d+)"
+    )
+    start, _ = event("Traffic request rate:")
+    finish, _ = event(r"Inference tasks completed\.")
+    measured = count("Total")
+    if not (begin < end < start < finish and total == success > 0 and failed == 0):
+        raise ValueError("AISBench warmup failed or phase boundaries are ambiguous")
+    if measured <= 0 or measured != count("Success") or count("Failed"):
+        raise ValueError("AISBench reported failed or missing business requests")
+    return {
+        "timezone": zone_name,
+        "warmup_start": begin,
+        "warmup_end": end,
+        "warmup_count": total,
+        "business_start": start,
+        "business_end": finish,
+        "business_count": measured,
+    }
+
+
+def exclude_aisbench_warmup(requests, evidence, issues):
+    """Fail closed on unmatched windows, clock disagreement, or extra traffic."""
+    warmup, measured = [], []
+    for request in requests:
+        times = [row.get("time") for row in request]
+        if not all(type(t) in (float, int) and math.isfinite(t) for t in times) or times != sorted(times):
+            issues["aisbench_invalid_wall_clock"] += 1
+            continue
+        # AISBench prints wall clocks truncated to milliseconds.
+        if evidence["warmup_start"] <= times[0] and times[-1] < evidence["warmup_end"] + 0.001:
+            warmup.append(request[0]["request_id"])
+        elif evidence["business_start"] <= times[0] and times[-1] < evidence["business_end"] + 0.001:
+            measured.append(request)
+        else:
+            issues["aisbench_outside_phase"] += 1
+    if len(warmup) != evidence["warmup_count"] or len(measured) != evidence["business_count"]:
+        issues["aisbench_count_mismatch"] += 1
+    if issues:
+        return requests, []
+    return measured, warmup
 
 
 def prediction_summary(pairs):
@@ -157,7 +257,46 @@ def store_summary(requests):
     }
 
 
-def assess(rows, status=None, output_tokens=None, expected_requests=None):
+def engine_state_summary(rows, requests):
+    by_rank = defaultdict(list)
+    errors = []
+    for row in rows:
+        if row.get("type") != "discovery_invalidation" or row.get("reason") not in (
+            "engine_state_error",
+            "engine_state_suspended",
+        ):
+            continue
+        by_rank[str(row.get("rank"))].append(row)
+        if is_count(row.get("monotonic_ns")):
+            errors.append(row["monotonic_ns"])
+    errors.sort()
+    delays = []
+    without_prior = 0
+    for dispatch, _, _ in requests:
+        if dispatch.get("fallback_reason") != "stale_events":
+            continue
+        when = dispatch["monotonic_ns"]
+        pos = bisect_right(errors, when)
+        if pos:
+            delays.append((when - errors[pos - 1]) / 1e6)
+        else:
+            without_prior += 1
+    return {
+        "errors_by_rank": {
+            rank: {
+                "count": len(group),
+                "kinds": dict(Counter(row.get("error_kind") or "unknown" for row in group)),
+                "forgotten_prefixes": sum(row.get("forgotten_prefixes", 0) for row in group),
+                "last_sync_age_s": distribution(row.get("last_sync_age_s") for row in group),
+            }
+            for rank, group in sorted(by_rank.items())
+        },
+        "stale_events_without_prior_error": without_prior,
+        "stale_events_ms_since_last_error_any_rank": summarize(delays),
+    }
+
+
+def assess(rows, status=None, output_tokens=None, expected_requests=None, probes=(), aisbench=None):
     starts = [row for row in rows if row.get("type") == "start"]
     if len(starts) != 1 or len({row.get("pid") for row in rows}) != 1:
         raise ValueError("select a single API epoch with one start event")
@@ -169,7 +308,11 @@ def assess(rows, status=None, output_tokens=None, expected_requests=None):
     dropped = status.get("counters", {}).get("journal_dropped", 0)
     if dropped:
         issues["journal_dropped"] = dropped
-    requests = list(join_requests(rows, output_tokens, issues))
+    probe_ids = verified_probe_ids(rows, start, probes)
+    requests = list(join_requests(rows, output_tokens, issues, probe_ids))
+    warmup_ids = []
+    if aisbench is not None:
+        requests, warmup_ids = exclude_aisbench_warmup(requests, aisbench, issues)
     if expected_requests is not None and len(requests) != expected_requests:
         issues["unexpected_request_count"] += 1
     intervals = defaultdict(list)
@@ -208,6 +351,9 @@ def assess(rows, status=None, output_tokens=None, expected_requests=None):
         "store_routing": start.get("store_routing", "legacy"),
         "requested_output_tokens_filter": output_tokens,
         "expected_requests": expected_requests,
+        "excluded_service_probe_ids": sorted(probe_ids),
+        "aisbench": aisbench,
+        "excluded_aisbench_warmup_ids": warmup_ids,
         "completed_requests": len(requests),
         "integrity": {"passed": bool(requests) and not issues, "issues": dict(issues)},
         "routing": {
@@ -218,6 +364,19 @@ def assess(rows, status=None, output_tokens=None, expected_requests=None):
             "changed_fraction_of_comparable": ratio(changed, compared),
         },
         "epoch_invalidations": dict(invalidations),
+        "engine_state": {
+            **engine_state_summary(rows, requests),
+            "tier_refresh_by_rank": {
+                str(rank): row["registry"]["tier_refresh"]
+                for rank, row in enumerate(status.get("engine_progress", []))
+                if row and (row.get("registry") or {}).get("tier_refresh") is not None
+            },
+            "failed_attempts_by_rank": {
+                str(s["rank"]): s["state_failures"]
+                for s in status.get("discovery", {}).get("ranks", [])
+                if "state_failures" in s
+            },
+        },
         "store_load": status.get("store_load"),
         "selection_us": summarize([d["shadow_us"] for d, _, _ in requests if d.get("shadow_us") is not None]),
         "dispatch_to_first_token_ms": summarize(
@@ -226,9 +385,10 @@ def assess(rows, status=None, output_tokens=None, expected_requests=None):
         "per_rank": per_rank,
         **store_summary(requests),
         "scope": (
-            "Unpinned successful requests with complete API-side timing. Rank loads use API phase intervals. "
+            "Unpinned requests excluding recorded checks and verified warmups. Rank loads use API intervals. "
             "Native comparisons use the same dispatch's preview. External hits combine DRAM and SSD. "
-            "Reload prices are estimates. Invalidations and journal drops cover the full API epoch."
+            "Reload prices are estimates. Invalidations and journal drops cover the full API epoch. "
+            "Stale-event delays measure temporal proximity only. Selection timings are per dispatch."
         ),
     }
 
@@ -238,12 +398,27 @@ def main():
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--output-tokens", type=int, help="filter by the requested max_tokens")
     parser.add_argument("--expected-requests", type=int, help="required completed count after filtering")
+    parser.add_argument("--aisbench-log", type=Path, help="verify and exclude this run's AISBench warmup")
+    parser.add_argument("--aisbench-timezone", default="UTC", help="AISBench log time zone (default UTC)")
     args = parser.parse_args()
     with (args.run / "journal.jsonl").open(encoding="utf-8") as stream:
         rows = [json.loads(line) for line in stream if line.strip()]
     path = args.run / "status.json"
     status = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-    report = assess(rows, status, args.output_tokens, args.expected_requests)
+    checks = args.run / "service-probes.jsonl"
+    probes = []
+    if checks.exists():
+        with checks.open(encoding="utf-8") as stream:
+            probes = [json.loads(line) for line in stream if line.strip()]
+    aisbench = None
+    if args.aisbench_log:
+        try:
+            aisbench = aisbench_evidence(
+                args.aisbench_log.read_text(encoding="utf-8"), args.aisbench_timezone
+            )
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            parser.error(str(exc))
+    report = assess(rows, status, args.output_tokens, args.expected_requests, probes, aisbench)
     print(json.dumps(report, indent=2, allow_nan=False))
     if not report["integrity"]["passed"]:
         raise SystemExit(1)

@@ -16,11 +16,31 @@ from kvcompass_ascend.config import Config
 from kvcompass_ascend.store_load import STORE_MODES
 
 
+def record_probe(run, status, dispatch, client_id):
+    """Keep successful unpinned health checks separate from business requests."""
+    if dispatch["pid"] != status["pid"]:
+        raise RuntimeError("API restarted during the store check")
+    probe = {
+        "pid": dispatch["pid"],
+        "config_sha256": status["config_sha256"],
+        "request_id": dispatch["request_id"],
+        "dispatch_ns": dispatch["monotonic_ns"],
+        "client_request_id": client_id,
+    }
+    with (run / "service-probes.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(probe) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--run", required=True, type=Path)
     parser.add_argument("--expect-routing", choices=STORE_MODES)
+    parser.add_argument(
+        "--before-benchmark",
+        action="store_true",
+        help="require reference parity and readiness without injecting inference traffic",
+    )
     args = parser.parse_args()
     cfg = Config.load(args.config)
     if not cfg.ssd_enabled or not cfg.engine_state_offload:
@@ -43,6 +63,13 @@ def main():
     )
     args.model, args.output_tokens, args.ignore_eos = cfg.served_model, 1, True
     status = json.loads((args.run / "status.json").read_text())
+    from store_reference import RECEIPT, verify_run
+
+    reference = args.run / RECEIPT
+    if reference.is_file():
+        verify_run(args.run, json.loads(reference.read_text()))
+    elif args.before_benchmark:
+        raise SystemExit("pre-benchmark verification requires KVCOMPASS_STORE_REFERENCE_LOG at launch")
     routing = status.get("store_routing", "baseline")
     if args.expect_routing and routing != args.expect_routing:
         raise SystemExit(f"expected {args.expect_routing} routing, got {routing}")
@@ -61,6 +88,18 @@ def main():
         models.raise_for_status()
         if args.model not in [m["id"] for m in models.json()["data"]]:
             raise RuntimeError("the expected model is missing from /v1/models")
+        if args.before_benchmark:
+            print(
+                json.dumps(
+                    dict(
+                        store_routing=routing,
+                        shared_store_verified=status.get("shared_store_verified"),
+                        mode=status["mode"],
+                        inference_probes=0,
+                    )
+                )
+            )
+            return
         alignment = cfg.engine_contract["cache_transfer_granularity"]
         maximum = cfg.engine_contract["runtime_limits"]["max_model_len"]
         tokens = calibration_prompt(client, args.model, min(maximum - 1, max(2049, alignment * 2 + 1)))
@@ -103,12 +142,14 @@ def main():
                 or row.get("fallback_reason") is not None
                 or decision.get("tier_tokens") is None
                 or (routing != "baseline" and (decision.get("store") or {}).get("mode") != routing)
+                or row.get("explicit_rank") is not None
                 or row["request_id"] != end["request_id"]
                 or row["dispatch_rank"] != end["engine_index"]
                 or end["engine_error"]
                 or end["abort_requested"]
             ):
                 raise SystemExit("request completed without a verified tier decision; inspect the journal")
+            record_probe(args.run, status, row, case["id"])
             return
         time.sleep(0.25)
     raise SystemExit(f"no matching dispatch and finish for {case['id']} in {journal}")

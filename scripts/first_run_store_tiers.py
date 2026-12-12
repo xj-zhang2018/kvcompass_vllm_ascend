@@ -60,6 +60,10 @@ def server(phase, work, cfg_path, extra, timeout):
                 time.sleep(1)
             else:
                 raise TimeoutError(f"{phase} startup timed out; see {log}")
+            if reference := os.getenv("KVCOMPASS_STORE_REFERENCE_LOG"):
+                from store_reference import read_profile, verify_run
+
+                verify_run(directory, read_profile(reference))
             yield directory, client
         finally:
             if proc.poll() is None:
@@ -174,6 +178,12 @@ def main():
     args, extra = parser.parse_known_args()
     if extra and extra[0] != "--":
         parser.error("pass extra vllm arguments after --")
+    if reference := os.getenv("KVCOMPASS_STORE_REFERENCE_LOG"):
+        from store_reference import configure, read_profile
+
+        if extra[1:]:
+            parser.error("do not override vLLM parameters when matching a reference log")
+        configure(read_profile(reference), os.environ)
     dp = int(os.environ.get("DP_SIZE", "4"))
     model = os.environ.get("SERVED_MODEL_NAME", Config().served_model)
     if not 0 <= args.rank < dp or args.repeats < 3 or args.startup_timeout <= 0:

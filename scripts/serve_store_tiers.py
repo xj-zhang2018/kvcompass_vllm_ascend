@@ -96,7 +96,19 @@ def main():
         parser.error("pass additional vllm arguments after --")
     if args.phase == "bootstrap" and args.config:
         parser.error("bootstrap discovers the layout without a router config")
+    reference = os.getenv("KVCOMPASS_STORE_REFERENCE_LOG")
+    if reference:
+        from store_reference import RECEIPT, check_calibration, configure, read_profile
+
+        if extra[1:]:
+            parser.error("do not override vLLM parameters when matching a reference log")
+        profile = read_profile(reference)
+        if args.config:
+            check_calibration(profile, args.config)
+        extra = ["--", *configure(profile, os.environ)]
     env = launch(args.phase, args.config, args.run)
+    if reference:
+        (Path(args.run) / RECEIPT).write_text(json.dumps(profile, indent=2))
     hash_algo = env.get("PREFIX_CACHING_HASH_ALGO", "sha256")
     if hash_algo not in ("sha256", "sha256_cbor"):
         parser.error("tier discovery requires sha256 or sha256_cbor")

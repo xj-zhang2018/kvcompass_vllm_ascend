@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from itertools import islice
 
 import msgpack
 import zmq
@@ -461,6 +462,16 @@ class EngineRegistry:
                 parent = raw
 
     def request(self, body):
+        response = self._capture(body)
+        if "updates" in response:
+            # The log owns immutable bytes and progress is published by replacement.
+            # Expensive decoding must not hold the scheduler's admission lock.
+            response["updates"] = [
+                [revision, msgpack.unpackb(packed, raw=False)] for revision, packed in response["updates"]
+            ]
+        return response
+
+    def _capture(self, body):
         with self.lock:
             now = time.monotonic()
             self.leases = OrderedDict((k, v) for k, v in self.leases.items() if now - v["time"] < 15)
@@ -490,6 +501,8 @@ class EngineRegistry:
                 result["store_identity"] = getattr(self.tier_observer, "store_identity", None)
                 ttl = getattr(self.tier_observer, "ttl", None)
                 result["tier_observed_at"] = self.tier_observer.deadline - ttl if ttl else 0.0
+                if hasattr(self.tier_observer, "stats"):
+                    result["registry"]["tier_refresh"] = self.tier_observer.stats()
                 result["registry"].update(
                     tier_observation_limit=self.tier_observer.limit,
                     tier_blocks_queried=len(self.tier_observer.shards),
@@ -513,6 +526,7 @@ class EngineRegistry:
             if kind == "hello":
                 return {
                     **result,
+                    "execution": self.layout.get("execution"),
                     "contract": self.contract,
                     "contract_sha256": contract_digest(self.contract),
                 }
@@ -543,11 +557,19 @@ class EngineRegistry:
                 if after < self.revision and (not self.log or self.log[0][0] > after + 1):
                     return {**result, "error": "revision_gap"}
                 rows, size = [], 0
-                for revision, packed in self.log:
-                    if revision > after:
+                # Usually no new events, or a short tail of the ring. Walk backwards
+                # from the newest revision only as far as the requested window.
+                pending = self.revision - after
+                if pending:
+                    window = self.log
+                    if pending <= 128:
+                        window = reversed(list(islice(reversed(self.log), pending)))
+                    for revision, packed in window:
+                        if revision <= after:
+                            continue
                         if rows and size + len(packed) > 2 * 1024 * 1024:
                             break
-                        rows.append([revision, msgpack.unpackb(packed, raw=False)])
+                        rows.append((revision, packed))
                         size += len(packed)
                         if len(rows) == 128:
                             break
@@ -555,7 +577,7 @@ class EngineRegistry:
                     **result,
                     "updates": rows,
                     "caught_up": not rows or rows[-1][0] == self.revision,
-                    "progress": copy.deepcopy(self.progress),
+                    "progress": self.progress,
                 }
             return {**result, "error": "unsupported_operation"}
 

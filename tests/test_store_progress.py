@@ -178,3 +178,175 @@ async def test_store_identity_and_poll_timestamp_follow_the_latest_snapshot(cfg)
     del registry.tier_observer.store_identity, registry.tier_observer.ttl
     await subscriber.poll()
     assert state.store_identity is None and state.tier_observed_at == 0.0
+
+
+def test_only_redundant_schedule_sample_is_skipped(monkeypatch):
+    tracker = StoreProgress()
+    tracker.decoding = {"r"}
+    output = NS(num_scheduled_tokens={"r": 4})
+    assert tracker.unchanged_decode(output)
+    assert not tracker.unchanged_decode(NS(num_scheduled_tokens={"r": 4, "new": 1}))
+    for name in ("scheduled_new_reqs", "preempted_req_ids", "finished_req_ids"):
+        assert not tracker.unchanged_decode(NS(num_scheduled_tokens={"r": 4}, **{name: ["other"]}))
+    tracker.allocated(request("other", "WAITING", 0), 3)
+    assert not tracker.unchanged_decode(output)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "stale"])
+async def test_transport_suspends_then_resumes_only_from_contiguous_poll(cfg, failure):
+    from conftest import remove, store
+
+    from kvcompass_ascend.engine_subscriber import TierUnavailable
+    from kvcompass_ascend.policy import RouterPolicy
+
+    enable_tiers(cfg)
+    registry = EngineRegistry(
+        dict(
+            layout(),
+            engine_state_offload=True,
+            ssd_enabled=True,
+            cache_transfer_granularity=2,
+            eagle_full_group_ids=[],
+        )
+    )
+    registry.tier_observer = NS(
+        fresh=lambda: True,
+        deadline=time.monotonic() + 10,
+        ttl=10,
+        limit=32,
+        shards={},
+        published={},
+        store_identity="a" * 64,
+    )
+    registry.ingest([store(), store(group=1)])
+    discovery = Discovery(cfg, ExactIndex(cfg.workers), require_layout=True)
+
+    class Client(DirectClient):
+        broken = False
+
+        async def call(self, body):
+            if self.broken:
+                if failure == "timeout":
+                    raise TimeoutError()
+                raise TierUnavailable("tier_evidence_stale")
+            return await super().call(body)
+
+    client = Client(registry)
+    subscriber = EngineStateSubscriber(cfg, discovery, 0, client=client)
+    await subscriber.restore()
+    policy = RouterPolicy(cfg, discovery)
+
+    def match():
+        return policy.lookup([1, 2, 3, 4, 5])[0][0]
+
+    assert match() == 4
+    client.broken = True
+    for _ in range(3):
+        await subscriber.poll()
+        assert not discovery.fresh(0) and match() == 0
+    assert discovery.invalidations[0]["engine_state_suspended"] == 1
+    assert sum(discovery.state_failures[0].values()) == 3
+    registry.ingest([remove([20], group=1)])
+    client.broken = False
+    await subscriber.poll()
+    assert discovery.fresh(0) and match() == 2
+    assert discovery.ranks[0].error is None
+    assert discovery.counters["snapshot_restored"] == 1
+    assert discovery.counters["engine_state_resumed"] == 1
+    client.broken = True
+    await subscriber.poll()
+    registry.ingest([remove([10], group=1)])
+    registry.log.clear()
+    client.broken = False
+    with pytest.raises(ValueError, match="revision_gap"):
+        await subscriber.poll()
+    assert match() == 0 and not discovery.fresh(0)
+
+
+async def test_sticky_error_never_reactivates_or_recursively_invalidates(cfg, monkeypatch):
+    import asyncio
+
+    registry = EngineRegistry(layout())
+    discovery = Discovery(cfg, ExactIndex(cfg.workers), require_layout=True)
+    subscriber = EngineStateSubscriber(cfg, discovery, 0, client=DirectClient(registry))
+    await subscriber.restore()
+    registry.fail(ValueError("connector reported invalid blocks during KV receive"))
+
+    async def stop_after_retries(_):
+        if discovery.state_failures[0]["connector_invalid_blocks"] >= 4:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_retries)
+    with pytest.raises(asyncio.CancelledError):
+        await subscriber.run()
+    assert not discovery.fresh(0)
+    assert discovery.invalidations[0] == {"engine_state_bootstrap": 1, "engine_state_error": 1}
+    assert discovery.last_invalidations[0]["error_kind"] == "connector_invalid_blocks"
+    assert discovery.state_failures[0]["connector_invalid_blocks"] == 4
+
+
+def test_registry_poll_pages_tail_and_immutable_progress():
+    from conftest import store
+
+    registry = EngineRegistry(layout())
+    for i in range(400):
+        registry.ingest([store(hashes=(i,), tokens=(3, 4))])
+    registry.progress = {"requests": [{"phase": "prefill"}]}
+    for after, count in ((0, 128), (272, 128), (399, 1), (400, 0)):
+        response = registry.request(dict(op="poll", after=after))
+        assert [seq for seq, _ in response["updates"]] == list(range(after + 1, after + count + 1))
+        assert response["caught_up"] is (after + count == 400)
+    registry.progress = {"requests": []}
+    assert response["progress"]["requests"] == [{"phase": "prefill"}]
+
+
+async def test_stale_directory_resumes_over_real_loopback_only_after_revalidation(cfg, unused_tcp_port):
+    from conftest import remove, store
+
+    from kvcompass_ascend.engine_state import EngineStateServer
+    from kvcompass_ascend.policy import RouterPolicy
+
+    enable_tiers(cfg)
+    cfg.engine_state_base_port = unused_tcp_port
+    record = dict(
+        layout(),
+        engine_state_offload=True,
+        ssd_enabled=True,
+        cache_transfer_granularity=2,
+        eagle_full_group_ids=[],
+    )
+    registry = EngineRegistry(record)
+    obs = NS(
+        deadline=time.monotonic() + 10,
+        ttl=10,
+        limit=32,
+        shards={},
+        published={},
+        store_identity="a" * 64,
+        stats=lambda: {"last_concurrency": 2},
+    )
+    obs.fresh = lambda: obs.deadline > time.monotonic()
+    registry.tier_observer = obs
+    registry.ingest([store(), store(group=1)])
+    discovery = Discovery(cfg, ExactIndex(cfg.workers), require_layout=True)
+    policy = RouterPolicy(cfg, discovery)
+    sub = EngineStateSubscriber(cfg, discovery, 0, on_progress=policy.update_engine_progress)
+    server = EngineStateServer(registry, unused_tcp_port)
+    server.start()
+    try:
+        await sub.restore()
+        assert policy.lookup([1, 2, 3, 4, 5])[0][0] == 4
+        obs.deadline = 0
+        await sub.poll()
+        assert not discovery.fresh(0)
+        assert policy.lookup([1, 2, 3, 4, 5])[0][0] == 0
+        assert discovery.ranks[0].error_kind == "tier_evidence_stale"
+        registry.ingest([remove([20], group=1)])
+        obs.deadline = time.monotonic() + 10
+        await sub.poll()
+        assert policy.lookup([1, 2, 3, 4, 5])[0][0] == 2
+        assert policy.engine_progress_status()[0]["registry"]["tier_refresh"]["last_concurrency"] == 2
+        assert discovery.counters["snapshot_restored"] == 1
+    finally:
+        sub.client.close()
+        server.close()
