@@ -203,6 +203,52 @@ def record_store(dispatch):
     return (dispatch.get("decision") or {}).get("store") or {}
 
 
+def dispatch_lines(business, finished, workers, report):
+    """Use verified business completions, not the scorer's candidate or predicted hit."""
+    requests, computed, last = [0] * workers, [0] * workers, {}
+    missing = 0
+    for d in business:
+        f = finished[d["request_id"]]
+        rank = f["engine_index"]
+        requests[rank] += 1
+        computed[rank] += d["prompt_tokens"] - f["actual_cached_tokens"]
+        last[rank] = max(last.get(rank, 0), f["monotonic_ns"])
+        native = (d.get("load_snapshot") or {}).get("native_lb") or {}
+        missing += not is_count(native.get("rank"))
+    # API completion skew is observable. It does not measure device utilization.
+    end = max(last.values())
+    gaps = [f"{(end - last[r]) / 1e9:.2f}" if r in last else "-" for r in range(workers)]
+    yield (
+        f"业务按 DP 顺序　请求 {requests}，重算 token {computed}，末次完成距全局结束秒数 [{', '.join(gaps)}]"
+    )
+
+    def labels(counts):
+        # Emit bounded reason codes only. Never include exception text or paths.
+        safe = Counter()
+        for label, n in counts.items():
+            safe[label if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", label) else "其他"] += n
+        return " ".join(f"{key}={n}" for key, n in safe.most_common()) or "无"
+
+    yield f"无原生快照 {missing}，原生回退 {labels(report['routing']['fallback_reasons'])}"
+    state = report["engine_state"]
+    invalid = report["epoch_invalidations"]
+    if state["errors_by_rank"]:
+        kinds = " ".join(f"DP{r} {labels(errors['kinds'])}" for r, errors in state["errors_by_rank"].items())
+        forgotten = sum(v["forgotten_prefixes"] for v in state["errors_by_rank"].values())
+        yield (
+            f"全程状态异常　清目录/暂停 {invalid.get('engine_state_error', 0)}/"
+            f"{invalid.get('engine_state_suspended', 0)}，遗忘前缀 {forgotten}，{kinds}"
+        )
+    # Temporal association only. The latest preceding invalidation may be on another DP.
+    prior = state["stale_events_ms_since_last_error_any_rank"]
+    without = state["stale_events_without_prior_error"]
+    if prior["samples"] or without:
+        detail = f"stale_events 有/无先前状态异常 {prior['samples']}/{without}"
+        if prior["samples"]:
+            detail += f"，距最近一次任意 DP 异常 {prior['min']:.1f}~{prior['max']:.1f} ms"
+        yield detail
+
+
 def timing_lines(business, status, report):
     """Show latency tails by ordinal only, hiding IDs, tokens, paths and log strings."""
     fields = ("identity", "index_and_holder_scan", "queue_and_score", "eligibility_and_guards")
@@ -253,6 +299,8 @@ def admission_lines(business, finished, fallbacks):
         joint = store.get("joint") or {}
         active = d["routing_mode"] == "active"
         rank = d["dispatch_rank"]
+        if any(store.get("decode_counts") or ()) and store.get("decode_rate_source"):
+            counts["rate_" + store["decode_rate_source"]] += 1
         counts["step"] += bool(store.get("decode_step_ms"))
         counts["joint"] += bool(joint)
         spare = selected((store.get("capacity") or {}).get("spare_blocks"), rank)
@@ -260,12 +308,22 @@ def admission_lines(business, finished, fallbacks):
             counts["capacity_samples"] += 1
             counts["negative_spare"] += spare < 0
         reason = joint.get("reason")
+        # P1 or the final guard may override the new candidate.
+        landed = active and joint.get("rank") == rank and not hint.get("applied")
         if reason in ("decode", "capacity") and joint["original_rank"] != joint["rank"]:
-            # Joint re-ranking precedes P1 and final admission. A veto or another winner
-            # is not evidence that this particular rank change actually reached the engine.
             counts[reason] += 1
-            if active and joint["rank"] == rank and not hint.get("applied"):
-                counts[reason + "_selected"] += 1
+            counts[reason + "_selected"] += landed
+        backlog = joint.get("backlog_ms")
+        if backlog:
+            counts["backlog_samples"] += 1
+            prior = joint["prior_rank"]
+            # A new choice can undo the previous guard and return to the initial rank.
+            if reason == "backlog" and prior != joint["rank"]:
+                counts["backlog"] += 1
+                if landed:
+                    counts["backlog_selected"] += 1
+                    counts["backlog_vs_initial"] += rank != joint["original_rank"]
+                    counts["backlog_delta_ms"] += backlog[rank] - backlog[prior]
         reasons[hint.get("reason")] += 1
         if hint.get("shared_tokens_hint", 0) <= 0:
             continue
@@ -279,6 +337,9 @@ def admission_lines(business, finished, fallbacks):
                 f = finished[d["request_id"]]
                 counts["selected"] += 1
                 stage[kind, "selected"] += 1
+                if kind == "predicted" and "queue_adjusted" in hint:
+                    counts["queue_samples"] += 1
+                    counts["earlier_ready"] += hint["queue_adjusted"] is True
                 counts["hit"] += f["actual_cached_tokens"] > 0
                 counts["hbm"] += f["actual_local_cached_tokens"] > 0
                 depth = hint.get("predicted_tokens") or hint.get("progress_tokens")
@@ -293,11 +354,22 @@ def admission_lines(business, finished, fallbacks):
         f"{fallbacks.get('store_capacity_pressure', 0)}/{fallbacks.get('store_decode_pressure', 0)}/"
         f"{fallbacks.get('cold_native_pressure', 0)}"
     )
+    if counts["rate_fresh"] + counts["rate_prior"] + counts["rate_floor"]:
+        yield (
+            f"有 Decode 时步价来源　新鲜/近期同负载/配置下限 "
+            f"{counts['rate_fresh']}/{counts['rate_prior']}/{counts['rate_floor']}"
+        )
     if counts["joint"]:
         yield (
             f"P0 相对初选改派，Decode 最终采用/提议 {counts['decode_selected']}/{counts['decode']}，"
             f"容量 {counts['capacity_selected']}/{counts['capacity']}，"
             f"实际落点预计余量为负/有估算 {counts['negative_spare']}/{counts['capacity_samples']}"
+        )
+    if counts["backlog_samples"]:
+        yield (
+            f"P0 积压估算覆盖 {counts['backlog_samples']}，改派提议 {counts['backlog']}，"
+            f"相对初选/保护后实际改派 {counts['backlog_vs_initial']}/{counts['backlog_selected']}，"
+            f"预计积压累计变化（实派−保护后）{counts['backlog_delta_ms']:+.1f} ms"
         )
     yield (
         f"P1 在途机会/有进度/干预/落到目标/其中命中/其中 HBM "
@@ -317,6 +389,8 @@ def admission_lines(business, finished, fallbacks):
             )
         else:
             opportunities = "阶段未记录"
+        if counts["queue_samples"]:
+            opportunities += f"，其中预测采用更早就绪估算 {counts['earlier_ready']}"
         yield f"P1 {opportunities}，已有命中/已同实例 {reasons['verified_prefix']}/{reasons['already_local']}"
         yield (
             f"P1 等待/缺样本/过期/进度不足/回载中/太晚/压力/排队/预算 "
@@ -326,7 +400,7 @@ def admission_lines(business, finished, fallbacks):
         )
 
 
-def routing(run, window, expected, tokens, concurrency, lines, issues):
+def routing(run, window, expected, tokens, concurrency, workers, lines, issues):
     status = load(run, "status.json")
     if (
         status["mode"] != "active"
@@ -405,10 +479,12 @@ def routing(run, window, expected, tokens, concurrency, lines, issues):
         f"选路 P99 {report['selection_us']['p99'] / 1000:.2f} ms，"
         f"状态异常 {sum(v['count'] for v in report['engine_state']['errors_by_rank'].values())}"
     )
+    if report["integrity"]["passed"]:
+        lines.extend(dispatch_lines(business, finished, workers, report))
     lines.append(
         f"跨 DP 机会/选中且回载 {coverage['cross_rank_opportunities']}/"
         f"{coverage['cross_rank_selected_with_external_hit']}，调价 {coverage['adjusted_reload_prices']}，"
-        f"DRAM/SSD 反馈 {report['store_load']['feedback_by_tier']}"
+        f"DRAM/SSD 累计反馈 {report['store_load']['feedback_by_tier']}"
     )
     batch = min(concurrency, len(business))
     if batch:
@@ -422,7 +498,7 @@ def routing(run, window, expected, tokens, concurrency, lines, issues):
         lines.append(
             f"HBM 置信度 {[round(x, 3) for x in confidence['hbm']]}，"
             f"DRAM/SSD {confidence['dram']:.3f}/{confidence['ssd']:.3f}，"
-            f"外池样本 {confidence['samples_dram']}/{confidence['samples_ssd']}"
+            f"当前代际外池样本 {confidence['samples_dram']}/{confidence['samples_ssd']}"
         )
 
 
@@ -447,7 +523,7 @@ def summarize(
         server(run, workers, expected + window["warmup_count"], tokens, lines, issues)
         if not offonly:
             stage = "调度状态、原始请求日志及审计"
-            routing(run, window, expected, tokens, concurrency, lines, issues)
+            routing(run, window, expected, tokens, concurrency, workers, lines, issues)
     except (OSError, ValueError, OverflowError, KeyError, TypeError, IndexError, AttributeError, csv.Error):
         # Only bounded, non-sensitive diagnostics are pasted back to the developer.
         issues.append(f"{stage}缺失或异常")

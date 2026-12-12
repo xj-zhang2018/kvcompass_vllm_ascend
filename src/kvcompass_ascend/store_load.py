@@ -3,7 +3,10 @@
 import math
 import os
 import time
+from collections import deque
+from statistics import median
 
+from .shared_store import verified_observation
 from .store_admission import instantaneous_decode_ms
 
 STORE_MODES = ("baseline", "directory", "phases", "adaptive")
@@ -46,6 +49,10 @@ class StoreLoad:
         self.adaptive = adaptive
         self.samples = [None] * cfg.workers
         self.steps = [None] * cfg.workers
+        # Keep only a small window of distinct pure completions per rank.
+        # It stores prices, never evidence of a live request or a cache hit.
+        self.cadence = [deque(maxlen=8) for _ in range(cfg.workers)]
+        self.cadence_after = [0.0] * cfg.workers
         self.generations = [None] * cfg.workers
         # Start at the measured cost. Queue pressure alone is not proof of
         # slowdown on either medium. Learn an excess only from confirmed receipts.
@@ -59,29 +66,81 @@ class StoreLoad:
         pool = self.generations[0]
         return pool and pool[2] and all(g and g[2] == pool[2] for g in self.generations)
 
+    def _reset_cadence(self, rank, now):
+        self.cadence[rank].clear()
+        # A later poll can repeat the last completion even after a reset.
+        self.cadence_after[rank] = now
+
+    def _observe_cadence(self, rank, step, observed, now):
+        if step is None:
+            return
+        history = self.cadence[rank]
+        completed = step.get("completed_monotonic") if isinstance(step, dict) else None
+        if type(completed) not in (int, float) or not 0 < completed <= observed:
+            self._reset_cadence(rank, now)
+            return
+        if not history and completed <= self.cadence_after[rank]:
+            return
+        ms, n, tokens = step.get("elapsed_ms"), step.get("participants"), step.get("scheduled_tokens")
+        limits = (self.cfg.engine_contract or {}).get("runtime_limits") or {}
+        if not (
+            type(ms) in (int, float)
+            and 0 < ms <= self.cfg.metrics_ttl_s * 1000
+            and type(n) is int
+            and type(tokens) is int
+            and 0 < n <= tokens <= (limits.get("max_num_batched_tokens") or tokens)
+            and n <= (limits.get("max_num_seqs") or n)
+        ):
+            self._reset_cadence(rank, now)
+            return
+        item = (completed, ms, n, tokens)
+        if history and completed <= history[-1][0]:
+            if history[-1] != item:
+                self._reset_cadence(rank, now)
+            return
+        # Historical prices must have been learned while the step was fresh.
+        if now - completed <= self.cfg.metrics_ttl_s:
+            history.append(item)
+
     def observe(self, rank, snapshot, entries, state):
+        now = time.monotonic()
         generation = (state.engine_epoch, state.recovery_generation, state.store_identity)
         if generation != self.generations[rank]:
             self.steps[rank] = None
             if self.generations[rank] is not None:
+                self._reset_cadence(rank, now)
                 self.extra = [0.0, 0.0]
             self.generations[rank] = generation
         self.samples[rank] = None
-        now = time.monotonic()
         try:
             rows = _valid_rows(snapshot)
-            if rows is None or snapshot["engine_epoch"] != state.engine_epoch:
-                return
             observed = snapshot["observed_monotonic"]
-            if not 0 <= now - observed <= self.cfg.metrics_ttl_s:
-                return
-        except (KeyError, TypeError, AttributeError):
+            valid = (
+                rows is not None
+                and snapshot["engine_epoch"] == state.engine_epoch
+                and type(observed) in (int, float)
+                and 0 <= now - observed <= self.cfg.metrics_ttl_s
+            )
+        except (KeyError, TypeError, AttributeError, OverflowError):
+            valid = False
+        if not valid:
+            self._reset_cadence(rank, now)
             return
         self.samples[rank] = (observed, rows)
         step = snapshot.get("step_ms")
         count = sum(row["phase"] == "decode" for row in rows.values())
-        if count and type(step) in (int, float) and 0 < step <= self.cfg.metrics_ttl_s * 1000:
-            self.steps[rank] = (observed, step, count)
+        if self.adaptive and "decode_step" in snapshot:
+            self.steps[rank] = None
+            if count:
+                self._observe_cadence(rank, snapshot["decode_step"], observed, now)
+            else:
+                self._reset_cadence(rank, now)
+        else:
+            # Older agents only report step_ms. Retain their pricing and
+            # phases-mode behavior without promoting those values to priors.
+            self.cadence[rank].clear()
+            if count and type(step) in (int, float) and 0 < step <= self.cfg.metrics_ttl_s * 1000:
+                self.steps[rank] = (observed, step, count)
         if self.adaptive and self._common_pool():
             for rid, row in rows.items():
                 entry = entries.get(rid)
@@ -121,6 +180,47 @@ class StoreLoad:
         error = observed_extra - pressure * self.extra[medium]
         self.extra[medium] = min(2.0, max(0.0, self.extra[medium] + self.cfg.belief_alpha * pressure * error))
         self.feedback[medium] += 1
+
+    def _decode_rate(self, discovery, fresh, counts, now):
+        cfg = self.cfg
+        floor = max(1.0, cfg.running_ms_per_request)
+        current, prior = [], []
+        total = sum(counts)
+        states = discovery.ranks
+        if (
+            self.adaptive
+            and total
+            and any(self.cadence)
+            and all(
+                discovery.fresh(r)
+                and verified_observation(s, now)
+                and s.store_identity == states[0].store_identity
+                and s.contract == states[0].contract
+                for r, s in enumerate(states)
+            )
+        ):
+            # Average concurrency seen by a sequence, so a single lightweight
+            # probe cannot set the per-sequence price for a much busier fleet.
+            target = sum(n * n for n in counts) / total
+            lifetime = max(cfg.metrics_ttl_s, cfg.event_ttl_s)
+            low, high = target / 1.5, target * 1.5
+            for r, history in enumerate(self.cadence):
+                if not fresh[r]:
+                    continue
+                for completed, ms, n, _ in history:
+                    age = now - completed
+                    if 0 <= age <= lifetime and low <= n <= high:
+                        (current if age <= cfg.metrics_ttl_s else prior).append(ms / n)
+        if current:
+            return max(floor, median(current)), "fresh"
+        steps = [
+            s for r, s in enumerate(self.steps) if fresh[r] and s and 0 <= now - s[0] <= cfg.metrics_ttl_s
+        ]
+        if steps:
+            return max(floor, sum(s[1] for s in steps) / sum(s[2] for s in steps)), "fresh"
+        if prior:
+            return max(floor, median(prior)), "prior"
+        return floor, "floor"
 
     def estimate(self, policy, tier_tokens):
         now = time.monotonic()
@@ -174,12 +274,7 @@ class StoreLoad:
         # One decode round interleaves with each batch of queued prefill. Split
         # its cost between per-sequence and context-dependent work. Pool fresh
         # step samples to avoid assigning a cheaper rate to a busier replica.
-        steps = [
-            s for r, s in enumerate(self.steps) if fresh[r] and s and 0 <= now - s[0] <= cfg.metrics_ttl_s
-        ]
-        per_sequence = max(
-            1.0, cfg.running_ms_per_request, sum(s[1] for s in steps) / max(1, sum(s[2] for s in steps))
-        )
+        per_sequence, rate_source = self._decode_rate(policy.discovery, fresh, counts, now)
         step_ms = instantaneous_decode_ms(counts, contexts, per_sequence)
         budget = (cfg.engine_contract or {}).get("runtime_limits") or {}
         batch_tokens = budget.get("max_num_batched_tokens")
@@ -211,6 +306,7 @@ class StoreLoad:
             decode_counts=counts,
             decode_context_tokens=contexts,
             decode_ms_per_sequence=per_sequence,
+            **({"decode_rate_source": rate_source} if self.adaptive else {}),
             pending_reload_ms=io,
             progress_ranks=fresh,
             pressure=pressure,

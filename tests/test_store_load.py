@@ -69,6 +69,124 @@ def row(rid, phase, remaining, *, external=0, elapsed=None, context=0):
     )
 
 
+def decode_sample(now, *, n=2, ms=14):
+    return dict(completed_monotonic=now, elapsed_ms=ms, participants=n, scheduled_tokens=4 * n)
+
+
+def decoders(state, count):
+    rows = []
+    for i in range(count):
+        rid = str(i)
+        state.phases.reserve(rid, 0, len(TOKENS))
+        state.phases.first_token(rid)
+        rows.append(row(rid, "decode", 0, context=16))
+    return rows
+
+
+@pytest.mark.parametrize("mode,rate", [("adaptive", 7), ("phases", 6)])
+def test_pure_completion_uses_scheduled_count_only_in_adaptive(cfg, tmp_path, mode, rate):
+    state = runtime(cfg, tmp_path, mode)
+    rows = decoders(state, 3)
+    progress(state, 0, *rows, step_ms=18, decode_step=decode_sample(time.monotonic()))
+    store = state.policy.decide(TOKENS).store
+    assert store["decode_counts"] == [3, 0]
+    assert store["decode_ms_per_sequence"] == rate
+    assert store["decode_step_ms"] == [rate * 3, 0]
+    if mode == "adaptive":
+        assert store["decode_rate_source"] == "fresh"
+    else:
+        assert "decode_rate_source" not in store
+
+
+def test_decode_prior_requires_live_progress_and_never_renews_on_duplicate(cfg, tmp_path, monkeypatch):
+    state = runtime(cfg, tmp_path)
+    rows = decoders(state, 2)
+    start = time.monotonic()
+    clock = SimpleNamespace(now=start)
+    monkeypatch.setattr("kvcompass_ascend.store_load.time", SimpleNamespace(monotonic=lambda: clock.now))
+    sample = decode_sample(start)
+    cfg.metrics_ttl_s, cfg.event_ttl_s = 1, 3
+
+    def check(age, source, rate, *, poll=True):
+        clock.now = start + age
+        if poll:
+            progress(state, 0, *rows, observed_monotonic=clock.now, decode_step=sample)
+        store = state.policy.decide(TOKENS).store
+        assert store["decode_rate_source"] == source
+        assert store["decode_ms_per_sequence"] == rate
+        return store
+
+    check(0, "fresh", 7)
+    check(0.75, "fresh", 7)
+    assert len(state.policy.store_load.cadence[0]) == 1
+    assert check(1.8, "floor", 1, poll=False)["progress_ranks"][0] is False
+    assert check(2.0, "prior", 7)["progress_ranks"][0] is True
+    check(3.01, "floor", 1)
+
+
+def test_decode_prior_filters_concurrency_and_drops_single_step_spikes(cfg, tmp_path):
+    state = runtime(cfg, tmp_path)
+    rows = decoders(state, 8)
+    for n, ms in ((1, 40), (8, 32), (8, 32), (8, 900)):
+        progress(state, 0, *rows, decode_step=decode_sample(time.monotonic(), n=n, ms=ms))
+        store = state.policy.decide(TOKENS).store
+        assert store["decode_ms_per_sequence"] == (1 if n == 1 else 4)
+
+
+@pytest.mark.parametrize("case", ["stale_first_seen", "different_pool", "suspended", "expired_tiers"])
+def test_decode_rate_requires_recent_evidence_and_verified_pool(cfg, tmp_path, case):
+    state = runtime(cfg, tmp_path)
+    rows = decoders(state, 2)
+    now = time.monotonic()
+    completed = now - cfg.metrics_ttl_s - 0.1 if case == "stale_first_seen" else now
+    progress(state, 0, *rows, decode_step=decode_sample(completed))
+    if case == "different_pool":
+        state.discovery.ranks[1].store_identity = "a" * 64
+    elif case == "suspended":
+        state.discovery.suspend_rank(0, "timeout")
+    elif case == "expired_tiers":
+        state.discovery.ranks[0].tier_valid_until = now
+    store = state.policy.decide(TOKENS).store
+    assert store["decode_rate_source"] == "floor"
+    assert store["progress_ranks"][0] and store["decode_counts"] == [2, 0]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["pool", "generation", "epoch", "unavailable", "invalid", "future", "count", "tokens", "conflict"],
+)
+def test_decode_prior_cannot_cross_recovery_or_bad_observations(cfg, tmp_path, case):
+    state = runtime(cfg, tmp_path)
+    rows = decoders(state, 2)
+    step = decode_sample(time.monotonic())
+    progress(state, 0, *rows, decode_step=step)
+    assert state.policy.decide(TOKENS).store["decode_rate_source"] == "fresh"
+    rank = state.discovery.ranks[0]
+    values = dict(decode_step=step)
+    if case == "pool":
+        rank.store_identity = "a" * 64
+    elif case == "generation":
+        rank.recovery_generation += 1
+    elif case == "epoch":
+        rank.engine_epoch = "new-epoch"
+    elif case == "unavailable":
+        values["available"] = False
+    else:
+        changes = {
+            "invalid": dict(elapsed_ms=float("nan")),
+            "future": dict(completed_monotonic=time.monotonic() + 1),
+            "count": dict(participants=True),
+            "tokens": dict(scheduled_tokens=1),
+            "conflict": dict(elapsed_ms=40),
+        }
+        values["decode_step"] = dict(step, **changes[case])
+    progress(state, 0, *rows, engine_epoch=rank.engine_epoch, **values)
+    progress(state, 0, *rows, engine_epoch=rank.engine_epoch, decode_step=step)
+    store = state.policy.decide(TOKENS).store
+    assert store["decode_rate_source"] == "floor" and store["decode_ms_per_sequence"] == 1
+    assert store["decode_counts"] == [2, 0]
+
+
 @pytest.mark.parametrize("medium,idx", [("CPU", 0), ("SSD", 1)])
 def test_shared_congestion_disappears_on_receive_and_trains_once(cfg, tmp_path, medium, idx):
     state = runtime(cfg, tmp_path)

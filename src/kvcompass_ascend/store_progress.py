@@ -21,6 +21,7 @@ class StoreProgress:
         self.previous_step = set()
         self.previous_time = None
         self.step_ms = None
+        self.decode_step = None
         self.allocation_pending = False
 
     def unchanged_decode(self, output):
@@ -51,6 +52,15 @@ class StoreProgress:
         if self.previous_time is not None and not self.previous_step.isdisjoint(current):
             duration = (now - self.previous_time) * 1000
             self.step_ms = duration if self.step_ms is None else 0.8 * self.step_ms + 0.2 * duration
+            # A poll can see a mixed batch, a later schedule, or fewer requests
+            # after retirement. Preserve the last pure completion by replacement,
+            # with that step's own denominator and clock, independent of step_ms.
+            self.decode_step = dict(
+                completed_monotonic=now,
+                elapsed_ms=duration,
+                participants=len(current),
+                scheduled_tokens=sum(scheduled.values()),
+            )
         else:
             self.step_ms = None
         self.previous_step = current
@@ -138,6 +148,7 @@ class StoreProgress:
         if not decoding:
             self.previous_step.clear()
             self.step_ms = None
+            self.decode_step = None
         return dict(
             schema="store-progress-v1",
             available=True,
@@ -150,4 +161,5 @@ class StoreProgress:
             loading_count=loading_count,
             loading_tokens=loading_tokens,
             step_ms=self.step_ms,
+            decode_step=self.decode_step,
         )

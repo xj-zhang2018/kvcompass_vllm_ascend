@@ -3,6 +3,7 @@
 import time
 from types import SimpleNamespace as NS
 
+import msgpack
 import pytest
 from test_engine_state import DirectClient, layout
 from test_tier_routing_cost import enable_tiers
@@ -116,6 +117,34 @@ def test_decode_cadence_excludes_prefill_idle_and_connector_only_steps(monkeypat
     running.status.name = "FINISHED_ABORTED"
     assert complete({"r": 4})["step_ms"] is None
     assert registry.progress["decode_count"] == 0
+
+
+def test_decode_step_keeps_actual_participants_and_time_across_mixed_polls(monkeypatch):
+    clock = NS(now=5.0)
+    monkeypatch.setattr("kvcompass_ascend.store_progress.time", NS(monotonic=lambda: clock.now))
+    scheduler, registry = scheduler_with_progress(monkeypatch, "adaptive")
+    scheduler.requests = {rid: request(rid, "RUNNING", 16) for rid in ("a", "b", "c")}
+    scheduler.requests["p"] = request("p", "RUNNING", 3)
+
+    def complete(scheduled):
+        clock.now += 0.0625
+        scheduler.update_from_output(NS(num_scheduled_tokens=scheduled), NS(kv_connector_output=None))
+        return registry.progress
+
+    assert complete({"p": 3})["decode_step"] is None
+    assert complete({"a": 4, "b": 4})["decode_step"] is None
+    step = complete({"a": 1, "b": 4})["decode_step"]
+    assert step == dict(completed_monotonic=clock.now, elapsed_ms=62.5, participants=2, scheduled_tokens=5)
+    mixed = complete({"a": 4, "p": 2})
+    assert mixed["decode_count"] == 3 and mixed["step_ms"] is None
+    assert mixed["observed_monotonic"] > step["completed_monotonic"]
+    wire = msgpack.packb(registry.request(dict(op="poll", after=0)), use_bin_type=True)
+    assert msgpack.unpackb(wire, raw=False)["progress"]["decode_step"] == step
+    assert complete({"a": 4})["decode_step"] == step
+    assert complete({"a": 4})["decode_step"]["participants"] == 1
+    assert mixed["decode_step"] == step  # A later observation cannot mutate an earlier poll.
+    scheduler.requests.clear()
+    assert complete({})["decode_step"] is None
 
 
 def test_failed_or_retired_receive_does_not_create_feedback():

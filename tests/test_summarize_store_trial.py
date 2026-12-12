@@ -142,7 +142,50 @@ def test_pasteable_summary_reconciles_business_and_server_windows(trial, tmp_pat
     ok, text = trial.summarize(tmp_path, 2, 5)
     assert ok and "定长完成 3/3" in text and "业务 2/2" in text
     assert "2/2/2/2/2/2" in text and "P0 单轮压力覆盖 2" in text and "置信度" in text
+    assert "请求 [2]，重算 token [140]" in text and "无原生快照 2" in text
     assert "private" not in text and before == {p: p.read_bytes() for p in tmp_path.iterdir()}
+
+
+def test_business_tail_uses_latest_actual_finish_and_distinguishes_suspension(trial):
+    rows = [dict(type="start", pid=12)]
+    business, finished = [], {}
+    for i, (rank, end) in enumerate(((0, 8), (3, 5), (0, 4), (1, 7)), 1):
+        d, first, f = events(i, i)
+        d.update(monotonic_ns=i * 10**9, dispatch_rank=rank)
+        first.update(engine_index=rank, monotonic_ns=i * 10**9 + 1)
+        f.update(engine_index=rank, monotonic_ns=end * 10**9)
+        if i <= 2:
+            d.update(fallback_reason="stale_events", routing_mode="native")
+        else:
+            d["load_snapshot"] = {"native_lb": {"rank": 0}}
+        rows.extend((d, first, f))
+        business.append(d)
+        finished[d["request_id"]] = f
+    for rank, reason, kind, when, forgotten in (
+        (1, "engine_state_suspended", "timeout", 1_700_000_000, 0),
+        (0, "engine_state_error", "revision_gap", 1_300_000_000, 19),
+        (1, "engine_state_suspended", "private-error-text", 5_000_000_000, 0),
+    ):
+        rows.append(
+            dict(
+                pid=12,
+                type="discovery_invalidation",
+                rank=rank,
+                reason=reason,
+                error_kind=kind,
+                monotonic_ns=when,
+                forgotten_prefixes=forgotten,
+            )
+        )
+    report = trial.assess(rows, output_tokens=5, expected_requests=4)
+    assert report["integrity"]["passed"]
+    text = "\n".join(trial.dispatch_lines(business, finished, 4, report))
+    assert "请求 [2, 1, 0, 1]，重算 token [140, 70, 0, 70]" in text
+    assert "[0.00, 1.00, -, 3.00]" in text  # DP2 has no business completion.
+    assert "无原生快照 2，原生回退 stale_events=2" in text
+    assert "清目录/暂停 1/2，遗忘前缀 19" in text
+    assert "DP1 timeout=1" in text and "DP0 revision_gap=1" in text and "private" not in text
+    assert "stale_events 有/无先前状态异常 1/1，距最近一次任意 DP 异常 300.0~300.0 ms" in text
 
 
 @pytest.mark.parametrize(
@@ -250,6 +293,47 @@ def test_final_rank_not_recommendation_controls_attribution(trial):
     assert "余量为负/有估算 1/3" in text
     assert "6/2/3/2/2/2" in text and "采用/机会 1/1、1/2" in text
     assert "等待/缺样本" in text and "6/0/0/0/0/0/0/0/0" in text
+
+
+def test_backlog_counts_only_final_overrides_relative_to_the_guard(trial):
+    requests, finished = [], {}
+    for i, (reason, proposed, actual, mode, hint_stage, adjusted) in enumerate(
+        (
+            ("backlog", 0, 0, "active", None, False),  # Revert to the initial rank.
+            ("backlog", 2, 2, "active", None, False),
+            ("backlog", 2, 2, "native", "predicted", True),  # Guard vetoed P1 and reranker.
+            ("backlog", 2, 0, "active", "predicted", True),  # Only P1 was applied.
+            ("same", 1, 0, "active", "observed", True),  # Never credit an observed hint.
+            ("same", 1, 0, "active", "predicted", False),
+        ),
+        1,
+    ):
+        d, _, f = events(i, i)
+        d.update(dispatch_rank=actual, routing_mode=mode)
+        store = d["decision"]["store"]
+        store["decode_counts"] = [0, int(i < 6), 0]
+        store["decode_rate_source"] = ("floor", "fresh", "prior")[i % 3]
+        store["joint"] = dict(
+            original_rank=0, prior_rank=1, rank=proposed, reason=reason, backlog_ms=[24.5, 35.0, 20.0]
+        )
+        store["inflight_prefix"] = (
+            dict(
+                shared_tokens_hint=20,
+                stage=hint_stage,
+                applied=True,
+                candidate_rank=0,
+                queue_adjusted=adjusted,
+            )
+            if hint_stage
+            else {}
+        )
+        requests.append(d)
+        finished[d["request_id"]] = f
+    text = "\n".join(trial.admission_lines(requests, finished, {}))
+    assert "新鲜/近期同负载/配置下限 2/2/1" in text
+    assert "积压估算覆盖 6，改派提议 4，相对初选/保护后实际改派 1/2" in text
+    assert "预计积压累计变化（实派−保护后）-25.5 ms" in text
+    assert "各自采用/机会 2/3、1/1，其中预测采用更早就绪估算 1" in text
 
 
 def test_fail_fast_v3_dataset_selection(trial, tmp_path):

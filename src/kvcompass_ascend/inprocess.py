@@ -389,6 +389,7 @@ class InProcessRuntime:
                             len(request.prompt_token_ids),
                             self.policy.current_output_tokens,
                             selection_deadline,
+                            pending=self.pending,
                         )
                         if signature:
                             producer_hint(

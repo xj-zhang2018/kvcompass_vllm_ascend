@@ -75,7 +75,58 @@ def pressure_guard(cfg, decision, view, prompt_tokens):
     return None, detail
 
 
-def _producer_window(policy, decision, rank, rid, depth, now):
+def within_batch(cfg, decision, rank, tokens):
+    """One shared bound across capacity, incremental work and backlog adjustments."""
+    joint = decision.store["joint"]
+    batch = cfg.engine_contract["runtime_limits"]["max_num_batched_tokens"]
+    for anchor in (joint["reference_rank"], joint["prior_rank"]):
+        limit = min(batch, tokens) * cfg.beta_ms_per_token[anchor]
+        if any(scores[rank] - scores[anchor] > limit for scores in (decision.scores_ms, joint["scores_ms"])):
+            return False
+    return True
+
+
+def _following_waiters(policy, now):
+    """Later queued compute in dispatch order, solely for the producer ETA.
+
+    Charge running, loading, replay and uncertain work in full. Build at most
+    once per dispatch, even when many producers match the same cold prefix.
+    No change to the consumer queue, actual reservations or cache evidence.
+    """
+    total = [0.0] * policy.cfg.workers
+    after = {}
+    for rid, entry in reversed(policy.phase_entries.items()):
+        r = entry["rank"]
+        after[rid] = total[r]
+        sample = policy.store_load.samples[r]
+        state = policy.discovery.ranks[r]
+        reserved = entry.get("store_reserved_at", 0)
+        if (
+            entry["phase"] != "prefill"
+            or not sample
+            or not 0 <= now - sample[0] <= policy.cfg.metrics_ttl_s
+            or entry.get("store_generation") != (state.engine_epoch, state.recovery_generation)
+            or not 0 < reserved <= now
+        ):
+            continue
+        observed, rows = sample
+        row = rows.get(rid)
+        if observed < reserved:
+            if row is not None:
+                continue
+        elif (
+            not row
+            or row["phase"] != "waiting"
+            or row.get("preemptions")
+            or row["prompt_tokens"] != entry["prompt_tokens"]
+            or row["context_tokens"] != 0
+        ):
+            continue
+        total[r] += max(0, entry["prefill_work_ms"] - entry.get("store_reload_ms", 0.0))
+    return after
+
+
+def _producer_window(policy, decision, rank, rid, depth, now, following):
     """Estimate when a shared cut might become usable, without assuming a cache hit."""
     cfg = policy.cfg
     entry = policy.phase_entries.get(rid)
@@ -126,12 +177,17 @@ def _producer_window(policy, decision, rank, rid, depth, now):
         return unavailable, None
     _, lookahead = geometry
     length = entry["prompt_tokens"]
-    # Price all other queued prefill as preceding this producer. This is
-    # deliberately conservative for work submitted after it. Compare against
-    # the earlier of dispatching here and starting on the current best DP.
+    # The producer and the new consumer have different queue positions.
+    # Work queued behind the producer still delays the consumer. Subtract it
+    # only from the former, retaining all in-flight I/O and the original
+    # earlier-of-two start check. The result is a hint, never a hit.
     own = beta * (length - completed)
     before = max(0.0, store["prefill_ms"][rank] - own)
-    ready = max(before, store["pending_reload_ms"][rank]) + beta * max(0, depth + lookahead - completed)
+    if not following:
+        following.update(_following_waiters(policy, now))
+    pending = store["pending_reload_ms"][rank]
+    ahead = max(before - following.get(rid, 0.0), pending)
+    ready = ahead + beta * max(0, depth + lookahead - completed)
     start = min(decision.queue_ms[decision.rank], decision.queue_ms[rank])
     if start <= ready or not math.isfinite(start):
         return "too_late", None
@@ -142,6 +198,7 @@ def _producer_window(policy, decision, rank, rid, depth, now):
         progress_tokens=0,
         credit_tokens=credit,
         predicted_tokens=depth,
+        queue_adjusted=ahead < max(before, pending),
         ready_ms=ready,
         start_ms=start,
         source_phase=phase,
@@ -174,7 +231,10 @@ def producer_hint(policy, decision, view, signature, prompt_tokens, *, deadline_
     plan = store.get("capacity")
     best = None
     verified = any(decision.matches)
-    protect_decode = store.get("joint", {}).get("reason") == "decode"
+    following = {}
+    joint = store.get("joint", {})
+    protect_decode = joint.get("reason") in ("decode", "backlog")
+    backlog = joint.get("backlog_ms")
     for rank in range(cfg.workers):
         for rid, depth in index.matching(rank, signature):
             if expired():
@@ -186,7 +246,7 @@ def producer_hint(policy, decision, view, signature, prompt_tokens, *, deadline_
             if not (fresh[n] and fresh[winner] and fresh[rank]) or now < policy.unhealthy_until[rank]:
                 hint["reason"] = "stale_progress"
                 continue
-            stage, data = _producer_window(policy, decision, rank, rid, depth, now)
+            stage, data = _producer_window(policy, decision, rank, rid, depth, now, following)
             if data is None:
                 if "stage" not in hint:
                     hint["reason"] = stage
@@ -195,6 +255,15 @@ def producer_hint(policy, decision, view, signature, prompt_tokens, *, deadline_
                 hint["stage"] = stage
             hint["progress_tokens"] = max(hint["progress_tokens"], data["progress_tokens"])
             gap = scores[rank] - scores[winner]
+            if backlog and rank != winner:
+                if backlog[rank] is None or backlog[winner] is None:
+                    hint["reason"] = "pressure"
+                    continue
+                if joint.get("reason") == "backlog" and not within_batch(cfg, decision, rank, prompt_tokens):
+                    hint["reason"] = "queue_cost"
+                    continue
+                # Predicted locality cannot spend a Decode advantage a second time.
+                gap += max(0.0, backlog[rank] - backlog[winner])
             allowance = min(cfg.gamma_ms_per_token, cfg.beta_ms_per_token[rank]) * data["credit_tokens"]
             if gap > allowance:
                 hint["reason"] = "queue_cost"

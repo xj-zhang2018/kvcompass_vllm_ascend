@@ -4,6 +4,7 @@ import time
 from dataclasses import replace
 
 from .store_admission import pressure_guard
+from .store_backlog import balance_decode
 from .store_capacity import capacity_plan
 
 
@@ -22,7 +23,7 @@ def _incremental_decode(decision, tokens, batch):
     ]
 
 
-def joint_select(policy, decision, view, tokens, output_tokens, deadline_ns=None):
+def joint_select(policy, decision, view, tokens, output_tokens, deadline_ns=None, *, pending=None):
     """Re-rank healthy candidates before the native guard. Do not rewrite hit evidence."""
     store = decision.store
     base = decision.rank
@@ -106,8 +107,20 @@ def joint_select(policy, decision, view, tokens, output_tokens, deadline_ns=None
         if protected and pressure_guard(cfg, replace(decision, rank=r), view, tokens)[0]:
             continue
         eligible.append(r)
-    if not eligible or out_of_time():
+    proposed = None
+    reason = "same"
+    if eligible:
+        proposed = min(eligible, key=lambda r: (scores[r], view["scores"][r], r))
+        reason = "capacity" if at_risk else "decode"
+
+    # If the old winner would hit a pressure guard, its effective destination
+    # is native. Retain the original fallback (and reason) unless we improve it.
+    if protected and pending is not None and not out_of_time():
+        prior = proposed if proposed is not None else reference
+        balanced = balance_decode(policy, decision, pending, view, fitting, prior, tokens, output_tokens)
+        if balanced is not None:
+            proposed, reason = balanced, "backlog"
+    if out_of_time() or proposed is None:
         return
-    proposed = min(eligible, key=lambda r: (scores[r], view["scores"][r], r))
     decision.rank = proposed
-    info.update(rank=proposed, reason="capacity" if at_risk else "decode")
+    info.update(rank=proposed, reason=reason)
