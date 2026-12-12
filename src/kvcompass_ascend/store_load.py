@@ -4,6 +4,8 @@ import math
 import os
 import time
 
+from .store_admission import instantaneous_decode_ms
+
 STORE_MODES = ("baseline", "directory", "phases", "adaptive")
 
 
@@ -178,7 +180,7 @@ class StoreLoad:
         per_sequence = max(
             1.0, cfg.running_ms_per_request, sum(s[1] for s in steps) / max(1, sum(s[2] for s in steps))
         )
-        mean_context = sum(contexts) / max(1, sum(counts))
+        step_ms = instantaneous_decode_ms(counts, contexts, per_sequence)
         budget = (cfg.engine_contract or {}).get("runtime_limits") or {}
         batch_tokens = budget.get("max_num_batched_tokens")
         decode, queues = [], []
@@ -186,8 +188,7 @@ class StoreLoad:
             rounds = 1
             if type(batch_tokens) is int and batch_tokens > 0:
                 rounds = max(1, math.ceil(compute[r] / (batch_tokens * cfg.beta_ms_per_token[r])))
-            weight = (counts[r] + contexts[r] / max(1, mean_context)) / 2
-            decode.append(per_sequence * weight * rounds)
+            decode.append(step_ms[r] * rounds)
             metric_floor = (
                 policy.waiting[r] * cfg.queue_ms_per_request + policy.running[r] * cfg.running_ms_per_request
             )
@@ -206,6 +207,7 @@ class StoreLoad:
         return queues, dict(
             prefill_ms=compute,
             decode_ms=decode,
+            decode_step_ms=step_ms,
             decode_counts=counts,
             decode_context_tokens=contexts,
             decode_ms_per_sequence=per_sequence,

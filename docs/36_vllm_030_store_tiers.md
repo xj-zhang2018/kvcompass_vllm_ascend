@@ -160,3 +160,39 @@ cat "$RUN/routing-audit.json"
 ```
 
 `integrity.passed` 核对请求、时序、实际 rank、日志缺失和样本数。`coverage` 统计跨 rank 证据、实际匹配的进度和动态估价覆盖。`store_load.feedback_by_tier` 按 DRAM、SSD 顺序统计在线样本。`routing` 记录相对原生候选的改派与回退，`prediction` 比较本地和外部命中预测。覆盖为零时需检查工作负载是否产生对应机会。API 派发到首 token 的时间与客户端 TTFT 分开统计。验证净收益时，在相同起始缓存状态、请求顺序和并发下比较 baseline 和 adaptive，另留 offonly 作整体对照。
+
+### Adaptive 的压力保护、分层反馈与在途前缀
+
+本版沿用原 0.30 三级 active.json、布局检查和启动参数。模型、并行策略、池配置、布局与原校准一致时无需重新 fit。下列逻辑在默认的 adaptive 主动路由下生效，显式配置的其他准入实验保持独立。
+
+- `decode_step_ms` 按 Decode 序列数和上下文长度估算一个调度步的压力。`decode_ms` 仍按前方 Prefill 批次数累计，用于预测排队开销。
+- 原生候选有空间、目标连完整注意力新增页的估计需求都无法容纳时，回退原生。可用块数依据 0.30 的 BlockPool.get_usage 排除空块。外池回载也会占用 HBM。本地页复用按乐观估计处理，真实分配仍由引擎决定。无缓存净优势且原生负载分、等待数、KV 占用都更高，单步 Decode 压力也不低时，同样回退。未禁止等缓存时向 Prefill 队列更短的实例改派。
+- HBM 置信度按 DP 维护，DRAM 和 SSD 按同一已验证外池分别维护。预测的本地命中范围与实测一致，且外池只涉及一个预测介质时，才用回载长度反馈更新该介质的置信度。混合介质、错误、已知抢占和过期代际的外池反馈不用于学习。实际物理介质仍需存储侧统计验证。
+- 在途索引复用前缀哈希过程，以布局对齐和 MTP 回看为准。同一个 DP 有多个相似请求时，按实际已完成的最长公共段比较，避免仍在排队的精确匹配遮住已有进度的部分匹配。索引只保留未完成 Prefill 的有限摘要，首 token、抢占、取消、失败、退出或过期后清理。未验证同池、进度过旧、存在已验证命中、目标压力过大时不会利用在途前缀改派。仅在已完成公共段的保守搬运估价能覆盖候选评分差时才优先同实例。不会因此发布缓存证据、减少预留工作量、等待其他请求或发起预取。
+
+### 8811 单轮验收
+
+使用原校准目录作为 WORK，其中需要 active.json 和 bootstrap/vllm.log。按原流程准备好独占设备、MetaService 和冷池。脚本不清理已有缓存，不停服务。已安装本提交后，在仓库根目录运行下列命令。AIS 指向原 AISBench 客户端目录，DS 指向原 hit50 的 gsm8k.jsonl。
+
+```bash
+RUN=$(mktemp -d "$WORK/active.XXXXXXXX")
+bash scripts/start_store_v3.sh "$RUN" "$AIS" "$DS"
+cat "$RUN/summary.txt"
+```
+
+只拉起服务可省略最后两个参数，之后可以在同一未接收推理请求的 RUN 上执行一次 `bash scripts/bench_store_hit50.sh "$RUN" "$AIS" "$DS"`。脚本会核验配置和 8811 健康状态，不注入推理探测。使用客户端副本及本地输出目录，保留原 30 秒静置、stream、并发 64、生成 512、DP4 和 8 卡。重复运行会被拒绝。summary.txt 可直接回传，evidence.tgz 留在测试机。数据完整性检查包含客户端、服务端 error/abort、完整输出、回载错误和日志审计。数据完整不等于性能达标。
+
+只读复核已有结果，纯三级卸载目录追加 --offonly。旧版本的摘要没有新增机制统计。
+
+```bash
+python scripts/summarize_store_trial.py --run "$RUN" --expected-requests 233 \
+  --output-tokens 512 --expected-concurrency 64
+```
+
+### 旧版证据回放边界
+
+```bash
+python scripts/replay_store_admission.py --config "$WORK/active.json" --run "$OLD_RUN"
+```
+
+此脚本限升级前的单一同池、单代际 adaptive 日志。先校验配置指纹、请求完整性、原始分数与轮转选择，再按日志顺序更新分层置信度。固定队列、缓存位置、动态搬运压力及历史实际反馈，不推演改派后未来缓存与队列变化。业务序号按派发顺序计算，排除预热。d05761e 的 hit50 单轮中，233 条业务有 231 条可评分，2 条因事件过期保留原生。复算得到 152 次改派降至 135 次，其中第 169 条保留 DP1。原日志无提示词及在途前缀摘要，无法还原实际 P1 命中率，也无法据此估计吞吐提升。

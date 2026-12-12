@@ -4,10 +4,10 @@ import math
 import time
 from collections import Counter
 
+from .inflight_prefix import DEFAULT_MAX_QUERY_CUTS as DEFAULT_MAX_QUERY_CUTS
 from .load_model import in_scope, service_ms, v2_scope_reason
 from .native_gain import native_gain_evidence
-
-DEFAULT_MAX_QUERY_CUTS = 512
+from .store_admission import pressure_guard
 
 
 def admission_mode(cfg):
@@ -59,6 +59,18 @@ def affinity_admission(policy, decision, native_view=None, prompt_tokens=None):
     """Require relative cache gain; optionally bound the override's request occupancy."""
     cfg = policy.cfg
     rank = decision.rank
+    if (
+        not cfg.affinity_admission_enabled
+        and decision.store
+        and decision.store.get("mode") == "adaptive"
+        and "decode_step_ms" in decision.store
+    ):
+        if native_view is None:
+            return "native_pressure_unavailable", None
+        if "kv_usage" in native_view and "waiting" in native_view:
+            if time.monotonic() < policy.unhealthy_until[native_view["rank"]]:
+                return None, None
+            return pressure_guard(cfg, decision, native_view, prompt_tokens)
     if (
         not cfg.affinity_admission_enabled
         and native_view is not None

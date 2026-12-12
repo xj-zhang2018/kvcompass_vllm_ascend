@@ -25,12 +25,14 @@ from .active import (
 )
 from .events import Discovery, EventSubscriber
 from .index import DRAM, SSD, make_index
+from .inflight_prefix import InflightPrefixes
 from .native_build import save_progress
 from .policy import RouterPolicy
 from .prefix_learning import PrefixLearning
 from .prefix_opportunity import sketch
 from .runtime_probe import RuntimeTimings
 from .shared_store import verified_observation
+from .store_admission import producer_hint
 
 LOG = logging.getLogger(__name__)
 
@@ -155,6 +157,17 @@ class InProcessRuntime:
         self.policy = RouterPolicy(cfg, self.discovery, store_routing=store_routing)
         self.policy.profile_enabled = True
         self.policy.trusted_token_ids = True
+        if (
+            mode == "active"
+            and store_routing == "adaptive"
+            and not passthrough
+            and cfg.policy == "kvcompass"
+            and not cfg.affinity_admission_enabled
+            and not self.prefix_learning
+        ):
+            self.policy.inflight_prefixes = InflightPrefixes(
+                cfg.workers, max_keys=cfg.index_capacity, ttl_s=cfg.metadata_ttl_s
+            )
         self.phases = PhaseReservations(self.policy)
         self.journal, self.status_path = Path(journal), Path(status_path)
         self.audit = audit
@@ -228,6 +241,10 @@ class InProcessRuntime:
         self.policy.update_engine_progress(rank, snapshot)
         epoch = snapshot["engine_epoch"]
         for rid in snapshot.get("preempted_request_ids", []):
+            if rid in self.pending and self.pending[rid]["dispatch_rank"] == rank:
+                self.pending[rid]["preempted"] = True
+                if self.policy.inflight_prefixes is not None:
+                    self.policy.inflight_prefixes.remove(rid)
             key = (epoch, rid)
             if key not in self.preemptions_seen:
                 self.preemptions_seen[key] = None
@@ -330,6 +347,8 @@ class InProcessRuntime:
         native_view = None
         learning = None
         learning_override = None
+        signature = ()
+        prefixes = self.policy.inflight_prefixes
         gate = active_guard(self, client, request, bypass) if self.mode == "active" else bypass
         if gate is None:
             if self.mode == "active":
@@ -339,12 +358,26 @@ class InProcessRuntime:
                     # Native-relative guards fall back without this context; never run a selector twice.
                     pass
             decision = self.policy.decide(request.prompt_token_ids)
+            if prefixes is not None:
+                confidence = self.policy.store_confidence
+                prefixes.reset(confidence.generation if confidence.pool_verified else None)
+                if confidence.pool_verified:
+                    signature = self.policy.inflight_signature
+                self.policy.inflight_signature = ()
             if self.mode == "active":
                 if decision.reason != self.cfg.policy:
                     gate = decision.reason
                 elif type(decision.rank) is not int or not 0 <= decision.rank < self.cfg.workers:
                     raise ValueError("invalid active rank")
                 else:
+                    if signature and native_view is not None:
+                        producer_hint(
+                            self.policy,
+                            decision,
+                            native_view,
+                            signature,
+                            len(request.prompt_token_ids),
+                        )
                     gate, admission = affinity_admission(
                         self.policy, decision, native_view, len(request.prompt_token_ids)
                     )
@@ -368,6 +401,7 @@ class InProcessRuntime:
         return {
             "request_id": request.request_id,
             "external_request_id": getattr(request, "external_req_id", None),
+            "_inflight_signature": signature if gate != "time_budget" else (),
             "prompt_tokens": len(request.prompt_token_ids or []),
             "explicit_rank": request.data_parallel_rank,
             "bypass": bypass,
@@ -467,6 +501,9 @@ class InProcessRuntime:
         if len(self.pending) >= self.max_pending or request.request_id in self.pending:
             self.counters["tracking_overflow_or_duplicate"] += 1
             return
+        signature = record.pop("_inflight_signature", ())
+        if signature:
+            self.policy.inflight_prefixes.add(request.request_id, rank, signature)
         self.pending[request.request_id] = record
         if self.prefix_learning and record["text_eligible"]:
             self.prefix_learning.note(request.request_id, rank, record["prefix_sketch"], time.monotonic())
@@ -508,6 +545,8 @@ class InProcessRuntime:
                 record["first_token_seen"] = True
                 if self.prefix_learning:
                     self.prefix_learning.first_token(output.request_id, time.monotonic())
+                if self.policy.inflight_prefixes is not None:
+                    self.policy.inflight_prefixes.remove(output.request_id)
                 phase = self.phases.first_token(output.request_id)
                 if phase:
                     counter = (
@@ -554,7 +593,7 @@ class InProcessRuntime:
                     and not self.cfg.engine_state_offload
                 ):
                     local_cached = record["actual_cached_tokens"]
-                self.policy.finish(rid, actual_decision, local_cached)
+                self.policy.finish(rid, actual_decision, local_cached, cache_stats=record)
             self.emit(
                 "finish",
                 request_id=rid,
@@ -628,6 +667,12 @@ class InProcessRuntime:
             "ssd_enabled": self.cfg.ssd_enabled,
             "store_routing": self.policy.store_routing,
             "store_load": self.policy.store_load.status() if self.policy.store_load else None,
+            "store_confidence": self.policy.store_confidence.status()
+            if self.policy.store_confidence
+            else None,
+            "inflight_producers": len(self.policy.inflight_prefixes)
+            if self.policy.inflight_prefixes is not None
+            else 0,
             "shared_store_verified": self.cfg.ssd_enabled
             and all(verified_observation(s, time.monotonic()) for s in self.discovery.ranks)
             and len({s.store_identity for s in self.discovery.ranks}) == 1,
@@ -718,6 +763,8 @@ class InProcessRuntime:
         self.flush()
 
     def release(self, request_id, reason):
+        if self.policy.inflight_prefixes is not None:
+            self.policy.inflight_prefixes.remove(request_id)
         if self.prefix_learning:
             self.prefix_learning.remove(request_id)
         entry = self.phases.release(request_id)

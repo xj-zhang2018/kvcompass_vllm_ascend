@@ -8,9 +8,18 @@ from prometheus_client.parser import text_string_to_metric_families
 
 from .cache_pressure import PRESSURE_METRICS, CachePressure
 from .index import DRAM, HBM, NONE, SSD, prefix_keys
+from .inflight_prefix import prefix_keys_with_inflight
 from .load_model import decode_penalty, phase_v2_queue, service_ms
 from .shared_store import extend_shared_prefixes
+from .store_confidence import StoreConfidence
 from .store_load import STORE_MODES, StoreLoad
+
+
+def _expected_reload(dram, ssd, dram_belief, ssd_belief):
+    if dram_belief == ssd_belief:
+        # Preserve the exact legacy ordering, including ties in baseline scoring.
+        return dram_belief * (dram + ssd)
+    return dram_belief * dram + ssd_belief * ssd
 
 
 @dataclass
@@ -80,6 +89,7 @@ class RouterPolicy:
         self.metrics_error: str | None = "not yet scraped"
         self.cache_pressure = CachePressure(cfg.workers)
         self.belief = [1.0] * cfg.workers
+        self.store_confidence = StoreConfidence(cfg, self.belief) if store_routing == "adaptive" else None
         self.reservations: dict[str, tuple[int, float]] = {}
         self.inflight_floor_ms = [0.0] * cfg.workers
         self.native_inflight = [0] * cfg.workers
@@ -94,6 +104,8 @@ class RouterPolicy:
         self.rotation = 0
         self.profile_enabled = False
         self.trusted_token_ids = False
+        self.inflight_prefixes = None
+        self.inflight_signature = ()
         self.lookup_timing_us = {}
         self.engine_progress = [None] * cfg.workers
         self.phase_entries = {}
@@ -192,9 +204,18 @@ class RouterPolicy:
                 query_lengths = sorted(
                     set(cuts) | {cut + size for cut in cuts for size in sizes if cut + size < len(tokens)}
                 )
-        keys = prefix_keys(
-            tokens, query_lengths, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids
-        )
+        if self.inflight_prefixes is not None and store is not None:
+            keys, self.inflight_signature = prefix_keys_with_inflight(
+                tokens,
+                query_lengths,
+                self.cfg.namespace,
+                self.cfg.engine_contract,
+                trusted_token_ids=self.trusted_token_ids,
+            )
+        else:
+            keys = prefix_keys(
+                tokens, query_lengths, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids
+            )
         hashed = time.perf_counter_ns() if started else 0
         shared = self.store_routing != "baseline"
         candidates = []
@@ -276,6 +297,7 @@ class RouterPolicy:
     def decide(self, tokens: list[int], allow_affinity: bool = True) -> Decision:
         started = time.perf_counter_ns() if self.profile_enabled else 0
         self.lookup_timing_us = {}
+        self.inflight_signature = ()
         if self.cfg.policy == "internal":
             zero = [0] * self.cfg.workers
             return Decision(
@@ -303,6 +325,9 @@ class RouterPolicy:
         if mode == "kvcompass_no_price":
             lam = 0.0
         beliefs = [1.0] * self.cfg.workers if mode == "kvcompass_no_belief" else self.belief[:]
+        if self.store_confidence:
+            self.store_confidence.sync_discovery(self.discovery)
+            store["confidence"] = self.store_confidence.status()
         if not self.metrics_fresh() and mode.startswith("kvcompass"):
             # Stale load estimates are not evidence of an idle holder.
             mode, reason = "least_load", "stale_metrics_fallback"
@@ -313,6 +338,9 @@ class RouterPolicy:
         reloads = []
         static_reload = []
         for r in range(self.cfg.workers):
+            dram_belief = ssd_belief = beliefs[r]
+            if self.store_confidence and self.cfg.policy != "kvcompass_no_belief":
+                beliefs[r], dram_belief, ssd_belief = self.store_confidence.weights(r, tier_tokens[r])
             effective = beliefs[r] * matches[r]
             residual = self.cfg.beta_ms_per_token[r] * max(0, len(tokens) - effective)
             if tier_tokens is None:
@@ -321,12 +349,12 @@ class RouterPolicy:
                 _, dram_tokens, ssd_tokens = tier_tokens[r]
                 dram = self.cfg.gamma_ms_per_token * dram_tokens
                 ssd = self.cfg.ssd_gamma_ms_per_token * ssd_tokens
-                static_reload.append(beliefs[r] * (dram + ssd))
+                static_reload.append(_expected_reload(dram, ssd, dram_belief, ssd_belief))
                 if self.store_load:
                     dp, sp = store["pressure"][r]
                     dram *= 1 + dp * self.store_load.extra[0]
                     ssd *= 1 + sp * self.store_load.extra[1]
-                reload_ms = beliefs[r] * (dram + ssd)
+                reload_ms = _expected_reload(dram, ssd, dram_belief, ssd_belief)
             reloads.append(reload_ms)
             forecast = self.cfg.network_ms[r] + q[r] + service_ms(self.cfg, r) + residual + reload_ms
             forecasts.append(forecast)
@@ -452,7 +480,13 @@ class RouterPolicy:
         self.idle_since[r] = time.monotonic()
 
     def finish(
-        self, request_id: str, decision: Decision, actual_cached: int | None, failed: bool = False
+        self,
+        request_id: str,
+        decision: Decision,
+        actual_cached: int | None,
+        failed: bool = False,
+        *,
+        cache_stats: dict | None = None,
     ) -> None:
         self.reservations.pop(request_id, None)
         rank = decision.rank
@@ -461,6 +495,14 @@ class RouterPolicy:
         self.idle_since[rank] = time.monotonic()
         if failed:
             self.unhealthy_until[rank] = time.monotonic() + self.cfg.metrics_ttl_s
+        if self.store_confidence:
+            if not failed and decision.store and decision.tier_tokens and cache_stats:
+                self.store_confidence.sync_discovery(self.discovery)
+                if self.discovery.fresh(rank):
+                    self.store_confidence.observe(
+                        decision.store.get("confidence"), rank, decision.tier_tokens[rank], cache_stats
+                    )
+            return
         claimed = decision.matches[rank]
         if actual_cached is not None and claimed > 0 and not failed:
             ratio = min(1.0, max(0.0, actual_cached / claimed))
