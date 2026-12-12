@@ -84,6 +84,7 @@ python scripts/first_run_store_tiers.py --work "$WORK"
 使用上一步的 WORK，或将 WORK 指向之前同一模型、并行拓扑、MTP 和存储配置的已校准目录。
 
 ```bash
+export KVCOMPASS_STORE_ROUTING=adaptive
 export RUN=$(mktemp -d "$WORK/active.XXXXXXXX")
 nohup python scripts/serve_store_tiers.py active \
     --config "$WORK/active.json" --run "$RUN" \
@@ -91,9 +92,39 @@ nohup python scripts/serve_store_tiers.py active \
 echo "$!" >"$RUN/service.pid"
 printf 'PID %s，运行目录 %s\n' "$(cat "$RUN/service.pid")" "$RUN"
 
-python scripts/check_store_service.py --config "$WORK/active.json" --run "$RUN"
+python scripts/check_store_service.py --config "$WORK/active.json" --run "$RUN" \
+    --expect-routing "$KVCOMPASS_STORE_ROUTING"
 ```
 
 验证会等待 active readiness，检查 `/health` 和模型列表，向指定 rank 预热同一长前缀，再发送不固定 rank 的请求，对齐 dispatch 和 finish。成功应看到 `passed=true`、`routing_mode="active"`、同一 request ID 和实际执行 rank。日志中每个 rank 的 `tier_tokens` 按 HBM、DRAM、SSD 的顺序给出评分所用 token 当量；`reload_ms` 是预计耗时，实际外部命中总量由 finish 的 `external` 给出。物理 SSD 读和回温另见首次测量中的 SSD 样本。若未通过，最少保留本轮命令、版本、报错、`status.json`、`vllm.log` 末尾以及 `reload.json`（若已生成）。
 
 缓存目录只覆盖各引擎已观察并保留的分组块。运行时的 `KVCOMPASS_MMC_MAX_BLOCKS`、`KVCOMPASS_MMC_POLL_S`、`KVCOMPASS_MMC_TTL_S` 分别控制观测窗口、轮询间隔和证据有效期。硬件、模型、分片、量化或回载通路变化后重新校准。校准得到的代价和实机端到端吞吐是两项独立结果。
+
+## 共享目录、阶段负载与动态回载
+
+在硬件、布局、模型、MTP、服务参数和池配置与原来一致的前提下，可直接用 64b369d 生成的三级 `active.json`。原有布局和权重校验仍在启动时执行。每次拉起使用单独的 RUN，配置指纹标识校准文件，`status.json` 和 journal 的 `start.store_routing` 另记实际策略。标准启动器在 bootstrap 和 measure 阶段强制使用 baseline。
+
+| KVCOMPASS_STORE_ROUTING | 主动选路使用的证据 |
+|---|---|
+| baseline | 原有各 rank 独立目录、请求预留和静态回载系数 |
+| directory | 增加同一池的跨 rank 外部前缀发现 |
+| phases | 在 directory 上增加 EngineCore 进度、Decode 压力和计算与异步回载的重叠估计 |
+| adaptive | 正式启动默认值，在 phases 上按介质估计并发回载代价 |
+
+共享范围为同一 API 下布局、MetaService、分片键空间和哈希设置一致的 DP 实例。只采用单个来源完整可验证的外部链。目标 rank 的 HBM、MTP 回看和对齐单独核验。外部证据撤销后，较旧的同池观察暂时失效，等待重新确认。各引擎继续在后台查询本地观测窗口，实际读取由 AscendStore 执行。
+
+阶段模型按请求 ID 对齐 API 预留与引擎进度。排队估计取剩余计算与异步回载工作的较大值，再加上解码压力，并保留原生在途量和指标下界。解码压力按序列数与上下文长度各半估算，使用连续纯 Decode 步间隔估算每序列代价，按排队 Prefill 所需批次数折算。缺失或过期的进度使用 API 预留，缓存目录失效仍走原生回退。
+
+每种介质的价格为校准 γ 乘以 `1 + a × W/(W+N)`。W 为同池已预留或正在回载的相应介质 token 当量，N 为本次预计从该介质回载的量。没有竞争时使用原价。a 初值为 1，范围为 0 至 2。仅对单一预测介质、外部长度吻合、存在竞争且无抢占的成功接收反馈更新一次。观测从异步分配成功到主机收到完成通知，包含调度与通知延迟。介质归属来自目录预测，实际 DRAM 和 SSD 物理读取请对照 MemCache 的计数器增量。
+
+### 在已有业务测试后验收
+
+等本轮请求完成且 journal 已刷出后运行。每个 RUN 对应一个服务进程。以下示例对应 hit50 一轮 233 个请求，按实际输入行数和请求输出上限修改过滤参数。省略两个可选参数可分析全部未指定 rank 的请求。
+
+```bash
+python scripts/audit_store_routing.py --run "$RUN" --output-tokens 512 --expected-requests 233 \
+    > "$RUN/routing-audit.json"
+cat "$RUN/routing-audit.json"
+```
+
+`integrity.passed` 核对请求、时序、实际 rank、日志缺失和样本数。`coverage` 统计跨 rank 证据、实际匹配的进度和动态估价覆盖。`store_load.feedback_by_tier` 按 DRAM、SSD 顺序统计在线样本。`routing` 记录相对原生候选的改派与回退，`prediction` 比较本地和外部命中预测。覆盖为零时需检查工作负载是否产生对应机会。API 派发到首 token 的时间与客户端 TTFT 分开统计。验证净收益时，在相同起始缓存状态、请求顺序和并发下比较 baseline 和 adaptive，另留 offonly 作整体对照。

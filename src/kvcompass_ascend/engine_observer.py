@@ -10,6 +10,7 @@ from functools import wraps
 from inspect import signature
 
 from .engine_state import EngineRegistry, EngineStateServer
+from .store_load import configured_store_mode
 
 LOG = logging.getLogger("vllm.kvcompass_ascend.engine_observer")
 
@@ -71,7 +72,7 @@ def validate_offload_connector(scheduler, layout):
         raise ValueError("offload EngineState requires non-layerwise asynchronous KV loads (load_async=true)")
 
 
-def observe_offload_admission(scheduler, registry):
+def observe_offload_admission(scheduler, registry, progress=None):
     """Check actual scheduler calls before trusting local admission events."""
     manager = scheduler.kv_cache_manager
     allocate, cache = manager.allocate_slots, manager.cache_blocks
@@ -92,7 +93,11 @@ def observe_offload_admission(scheduler, registry):
             and fields.get("delay_cache_blocks") is not True
         ):
             registry.fail(ValueError("external KV allocation bypassed deferred cache admission"))
-        return allocate(request, num_new_tokens, *args, **kwargs)
+        blocks = allocate(request, num_new_tokens, *args, **kwargs)
+        external = fields.get("num_external_computed_tokens", 0)
+        if progress is not None and blocks is not None and external and fields.get("delay_cache_blocks"):
+            progress.allocated(request, external)
+        return blocks
 
     @wraps(cache)
     def cache_blocks(request, *args, **kwargs):
@@ -192,9 +197,14 @@ def install_engine_state(
     pools.update(m.block_pool for m in scheduler.kv_cache_manager.coordinator.single_type_managers)
     if any(not pool.enable_kv_cache_events for pool in pools):
         raise ValueError("authoritative engine state requires native KV cache events on every pool")
+    store_progress = None
     if offload:
-        observe_offload_admission(scheduler, registry)
-        registry.progress = {"available": False, "reason": "offload EngineState covers local HBM residency"}
+        if modern and configured_store_mode() in ("phases", "adaptive"):
+            from .store_progress import StoreProgress
+
+            store_progress = StoreProgress()
+        observe_offload_admission(scheduler, registry, store_progress)
+        registry.progress = {"available": False, "reason": "store progress disabled"}
     cursors, retired = {}, {}
 
     def observe_pending():
@@ -213,12 +223,15 @@ def install_engine_state(
         except Exception as exc:
             registry.fail(exc)
 
-    def sample():
+    def sample(*, completed_step=None):
         observe_pending()
-        if offload:
+        if offload and store_progress is None:
             return
         try:
-            progress = request_progress(scheduler, retired)
+            if store_progress is not None:
+                progress = store_progress.sample(scheduler, completed_step=completed_step)
+            else:
+                progress = request_progress(scheduler, retired)
         except Exception as exc:
             progress = dict(available=False, reason=type(exc).__name__ + ": " + str(exc))
         with registry.lock:
@@ -254,7 +267,11 @@ def install_engine_state(
             if getattr(connector_output, "invalid_block_ids", None):
                 registry.fail(ValueError("connector reported invalid blocks during KV receive"))
         result = update(*args, **kwargs)
-        sample()
+        if store_progress is not None:
+            output = args[0] if args else kwargs.get("scheduler_output")
+            sample(completed_step=getattr(output, "num_scheduled_tokens", {}))
+        else:
+            sample()
         return result
 
     scheduler.kv_cache_manager.take_events = take_events

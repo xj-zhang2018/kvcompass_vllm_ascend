@@ -13,12 +13,14 @@ from probe_cache_locality import complete
 from smoke_active import correlated
 
 from kvcompass_ascend.config import Config
+from kvcompass_ascend.store_load import STORE_MODES
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--run", required=True, type=Path)
+    parser.add_argument("--expect-routing", choices=STORE_MODES)
     args = parser.parse_args()
     cfg = Config.load(args.config)
     if not cfg.ssd_enabled or not cfg.engine_state_offload:
@@ -40,6 +42,18 @@ def main():
         check=True,
     )
     args.model, args.output_tokens, args.ignore_eos = cfg.served_model, 1, True
+    status = json.loads((args.run / "status.json").read_text())
+    routing = status.get("store_routing", "baseline")
+    if args.expect_routing and routing != args.expect_routing:
+        raise SystemExit(f"expected {args.expect_routing} routing, got {routing}")
+    if routing != "baseline" and not status.get("shared_store_verified"):
+        raise SystemExit("DP replicas lack a verified shared store identity; inspect EngineState status")
+    if routing in ("phases", "adaptive"):
+        progress = status.get("engine_progress", [])
+        if len(progress) != cfg.workers or not all(
+            p.get("available") and p.get("schema") == "store-progress-v1" for p in progress
+        ):
+            raise SystemExit(f"missing store progress on one or more ranks: {progress}")
     journal = args.run / "journal.jsonl"
     with httpx.Client(base_url=cfg.upstream, timeout=cfg.request_timeout_s, trust_env=False) as client:
         client.get("/health").raise_for_status()
@@ -70,6 +84,9 @@ def main():
                 json.dumps(
                     dict(
                         request_id=row["request_id"],
+                        store_routing=routing,
+                        shared_store_verified=status.get("shared_store_verified"),
+                        store=decision.get("store"),
                         rank=row["dispatch_rank"],
                         routing_mode=row.get("routing_mode"),
                         fallback=row.get("fallback_reason"),
@@ -85,6 +102,7 @@ def main():
                 row.get("routing_mode") != "active"
                 or row.get("fallback_reason") is not None
                 or decision.get("tier_tokens") is None
+                or (routing != "baseline" and (decision.get("store") or {}).get("mode") != routing)
                 or row["request_id"] != end["request_id"]
                 or row["dispatch_rank"] != end["engine_index"]
                 or end["engine_error"]

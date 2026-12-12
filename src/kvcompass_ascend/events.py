@@ -18,6 +18,7 @@ import zmq.asyncio
 from zmq.utils.monitor import recv_monitor_message
 
 from .index import DRAM, HBM, NONE, SSD, digest_key, new_digest, token_bytes
+from .shared_store import StoreWithdrawals
 
 LOG = logging.getLogger(__name__)
 END_SEQ = b"\xff" * 8
@@ -54,6 +55,8 @@ class RankEvidence:
         self.published: dict[int, int] = {}
         self.key_depths: dict[int, int] = {}
         self.tier_valid_until = 0.0
+        self.tier_observed_at = 0.0
+        self.store_identity = None
         self.last_sync = 0.0
         self.reset_at = time.monotonic()
         self.unknown_groups: set[int] = set()
@@ -82,6 +85,7 @@ class Discovery:
         self.invalidations = [Counter() for _ in range(cfg.workers)]
         self.last_invalidations = [None] * cfg.workers
         self.event_hash_observations = [defaultdict(Counter) for _ in range(cfg.workers)]
+        self.store_withdrawals = StoreWithdrawals(cfg.max_nodes_per_rank)
 
     def clear_rank(self, rank: int, reason: str = "clear") -> None:
         state = self.ranks[rank]
@@ -108,6 +112,8 @@ class Discovery:
     def heartbeat(self, rank: int) -> None:
         self.ranks[rank].last_sync = time.monotonic()
         self.ranks[rank].recovering = False
+        if self.store_withdrawals.removed:
+            self.store_withdrawals.discard_before(min(r.tier_observed_at for r in self.ranks))
 
     def _remove_depth(self, depth: int) -> None:
         self.depth_holders[depth] -= 1
@@ -190,6 +196,8 @@ class Discovery:
                 node = state.nodes.get(ident)
                 if node is not None and medium in node.media:
                     node.media.remove(medium)
+                    if medium in ("CPU", "SSD") and state.store_identity:
+                        self.store_withdrawals.record(rank, state, ident)
                     self._propagate(rank, [ident])
                     if not node.media:
                         state.removals_since_compaction += 1

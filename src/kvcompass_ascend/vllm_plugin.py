@@ -200,6 +200,7 @@ def register():
         def factory(client, audit):
             from .config import Config
             from .inprocess import InProcessRuntime
+            from .store_load import configured_store_mode
 
             try:
                 cfg = Config.load(os.environ["KVCOMPASS_INPROCESS_CONFIG"])
@@ -214,6 +215,7 @@ def register():
                     os.environ.get("KVCOMPASS_INPROCESS_STATUS", f"logs/inprocess_{mode}.status.json"),
                     audit,
                     mode=mode,
+                    store_routing=configured_store_mode() if cfg.ssd_enabled else "baseline",
                     budget_ms=float(os.environ.get("KVCOMPASS_SELECTION_BUDGET_MS", "10")),
                     max_prompt_tokens=int(os.environ.get("KVCOMPASS_MAX_PROMPT_TOKENS", "262144")),
                     max_query_cuts=int(os.environ.get("KVCOMPASS_MAX_QUERY_CUTS", "512")),

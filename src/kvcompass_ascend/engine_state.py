@@ -487,6 +487,9 @@ class EngineRegistry:
             if self.contract.get("ssd_enabled"):
                 # EngineCore and the API share the same host monotonic clock.
                 result["tier_valid_until"] = self.tier_observer.deadline
+                result["store_identity"] = getattr(self.tier_observer, "store_identity", None)
+                ttl = getattr(self.tier_observer, "ttl", None)
+                result["tier_observed_at"] = self.tier_observer.deadline - ttl if ttl else 0.0
                 result["registry"].update(
                     tier_observation_limit=self.tier_observer.limit,
                     tier_blocks_queried=len(self.tier_observer.shards),

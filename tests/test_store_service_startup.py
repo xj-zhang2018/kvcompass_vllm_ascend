@@ -91,6 +91,13 @@ def test_three_phases_share_layout_and_use_measured_costs_only(tmp_path, monkeyp
     p = tmp_path / "active.json"
     p.write_text(json.dumps(active.to_dict()))
     env = launch("active", p, tmp_path / "active")
+    assert env["KVCOMPASS_STORE_ROUTING"] == "adaptive"
+    assert bootstrap["KVCOMPASS_STORE_ROUTING"] == measure["KVCOMPASS_STORE_ROUTING"] == "baseline"
+    monkeypatch.setenv("KVCOMPASS_STORE_ROUTING", "baseline")
+    assert launch("active", p, tmp_path / "baseline")["KVCOMPASS_STORE_ROUTING"] == "baseline"
+    monkeypatch.setenv("KVCOMPASS_STORE_ROUTING", "typo")
+    with pytest.raises(ValueError, match="KVCOMPASS_STORE_ROUTING"):
+        launch("active", p, tmp_path / "bad")
     assert Config.load(p).engine_contract["cache_transfer_granularity"] == 4
     assert env["KVCOMPASS_ACTIVE_PASSTHROUGH"] == env["VLLM_SERVER_DEV_MODE"] == "0"
     assert env["KVCOMPASS_SSD_ENABLED"] == "1" and env["KVCOMPASS_API_HOST"] == "0.0.0.0"

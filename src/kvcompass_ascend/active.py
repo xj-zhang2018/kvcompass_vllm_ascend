@@ -146,6 +146,13 @@ class PhaseReservations:
                 or output_tokens == cfg.phase_load_model["output_tokens"]
             ),
         }
+        if decision is not None and decision.store and "pressure" in decision.store:
+            entry.update(
+                store_reserved_at=time.monotonic(),
+                store_tokens=decision.tier_tokens[rank][1:],
+                store_pressure=decision.store["pressure"][rank],
+                store_reload_ms=decision.reload_ms[rank],
+            )
         self.entries[request_id] = entry
         self.policy.reservations[request_id] = (rank, prefill + decode)
         return dict(entry)

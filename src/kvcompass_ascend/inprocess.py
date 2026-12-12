@@ -30,6 +30,7 @@ from .policy import RouterPolicy
 from .prefix_learning import PrefixLearning
 from .prefix_opportunity import sketch
 from .runtime_probe import RuntimeTimings
+from .shared_store import verified_observation
 
 LOG = logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ class InProcessRuntime:
         audit,
         *,
         mode="shadow",
+        store_routing="baseline",
         max_pending=8192,
         journal_capacity=16384,
         budget_ms=10.0,
@@ -150,7 +152,7 @@ class InProcessRuntime:
             on_invalidate=lambda detail: self.emit("discovery_invalidation", **detail),
             require_layout=cfg.engine_state_enabled,
         )
-        self.policy = RouterPolicy(cfg, self.discovery)
+        self.policy = RouterPolicy(cfg, self.discovery, store_routing=store_routing)
         self.policy.profile_enabled = True
         self.policy.trusted_token_ids = True
         self.phases = PhaseReservations(self.policy)
@@ -177,6 +179,7 @@ class InProcessRuntime:
         self.preemptions_seen = {}
         self.emit(
             "start",
+            store_routing=self.policy.store_routing,
             config_sha256=cfg.fingerprint(),
             audit=audit,
             passthrough=passthrough,
@@ -623,6 +626,11 @@ class InProcessRuntime:
             "engine_state_enabled": self.cfg.engine_state_enabled,
             "engine_state_offload": self.cfg.engine_state_offload,
             "ssd_enabled": self.cfg.ssd_enabled,
+            "store_routing": self.policy.store_routing,
+            "store_load": self.policy.store_load.status() if self.policy.store_load else None,
+            "shared_store_verified": self.cfg.ssd_enabled
+            and all(verified_observation(s, time.monotonic()) for s in self.discovery.ranks)
+            and len({s.store_identity for s in self.discovery.ranks}) == 1,
             "engine_contract_sha256": __import__("hashlib")
             .sha256(json.dumps(self.cfg.engine_contract, sort_keys=True).encode())
             .hexdigest()

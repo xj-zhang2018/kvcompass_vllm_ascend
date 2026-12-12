@@ -143,7 +143,7 @@ def test_install_uses_030_scheduler_and_metadata_module(monkeypatch):
     kvpp = SimpleNamespace(from_vllm_config=lambda cfg: SimpleNamespace(size=1))
     monkeypatch.setitem(sys.modules, "vllm_ascend.ascend_config", SimpleNamespace(KVPPConfig=kvpp))
     monkeypatch.setattr(store_tiers, "store_key_prefixes", lambda pool, groups, md: {0: ["model@"]})
-    monkeypatch.setattr(store_tiers, "_endpoint", lambda: "http://127.0.0.1/batch_query_keys")
+    monkeypatch.setattr(store_tiers, "_endpoints", lambda: ("rpc", "http://127.0.0.1/batch_query_keys"))
     monkeypatch.setattr(threading.Thread, "start", lambda self: None)
     pool = SimpleNamespace(
         compress_ratios=None,
@@ -164,6 +164,7 @@ def test_install_uses_030_scheduler_and_metadata_module(monkeypatch):
     )
     observer = store_tiers.install_store_tier_observer(scheduler, registry)
     try:
+        assert len(bytes.fromhex(observer.store_identity)) == 32
         raw = b"a" * 32
         assert observer.keys_for(dict(group=0, hash=raw)) == ["model@" + raw.hex()]
     finally:

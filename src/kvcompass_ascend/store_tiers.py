@@ -1,6 +1,8 @@
 """Read MemCache 1.3 replica states for observed vLLM blocks, outside the scheduler thread."""
 
+import hashlib
 import itertools
+import json
 import logging
 import math
 import os
@@ -16,7 +18,7 @@ LOG = logging.getLogger(__name__)
 READABLE = 1  # MemCache v1.3.x mmc_blob_state.h. ALLOCATED=0, REMOVING=2.
 
 
-def _endpoint():
+def _endpoints():
     def read(path):
         values = {}
         with open(path, encoding="utf-8") as config:
@@ -42,7 +44,11 @@ def _endpoint():
         or endpoint.path not in ("", "/")
     ):
         raise ValueError("invalid MemCache HTTP metrics URL")
-    return f"{endpoint.scheme}://{endpoint.netloc}/batch_query_keys"
+    return rpc, f"{endpoint.scheme}://{endpoint.netloc}/batch_query_keys"
+
+
+def _endpoint():
+    return _endpoints()[1]
 
 
 def _readable_media(keys, reply):
@@ -283,7 +289,7 @@ def install_store_tier_observer(scheduler, registry):
     prefixes = checked_store_key_prefixes(
         scheduler, registry.contract["groups"], registry.contract["geometry"]["hash_block_size"]
     )
-    endpoint = _endpoint()
+    rpc, endpoint = _endpoints()
     limit = int(os.getenv("KVCOMPASS_MMC_MAX_BLOCKS", "1024"))
 
     timeout = 1.0
@@ -297,6 +303,12 @@ def install_store_tier_observer(scheduler, registry):
         period=float(os.getenv("KVCOMPASS_MMC_POLL_S", "2")),
         ttl=float(os.getenv("KVCOMPASS_MMC_TTL_S", "10")),
     )
+    # The API may share external evidence only for the same MetaService and physical key space.
+    algo = scheduler.vllm_config.cache_config.prefix_caching_hash_algo
+    identity = json.dumps(
+        [rpc, endpoint, prefixes, algo, os.getenv("PYTHONHASHSEED")], sort_keys=True, separators=(",", ":")
+    )
+    observer.store_identity = hashlib.sha256(identity.encode()).hexdigest()
     observer.close_query = client.close
     observer.thread.start()
     return observer

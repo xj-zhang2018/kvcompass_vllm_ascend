@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from kvcompass_ascend.config import Config
+from kvcompass_ascend.store_load import STORE_MODES
 
 
 def launch(phase, path, run):
@@ -35,6 +36,9 @@ def launch(phase, path, run):
     extra.update(backend="memcache", load_async=True, use_layerwise=False)
     extra.setdefault("lookup_rpc_port", "0")
     mode = "off" if phase == "bootstrap" else "active"
+    routing = env.get("KVCOMPASS_STORE_ROUTING", "adaptive") if phase == "active" else "baseline"
+    if routing not in STORE_MODES:
+        raise ValueError(f"KVCOMPASS_STORE_ROUTING must be one of {STORE_MODES}")
     alias = env.get("SERVED_MODEL_NAME", cfg.served_model)
     if path and alias != cfg.served_model:
         raise ValueError("SERVED_MODEL_NAME differs from the calibrated configuration")
@@ -57,6 +61,7 @@ def launch(phase, path, run):
         KVCOMPASS_CALIBRATION_KEYS="1",
         KVCOMPASS_ENGINE_STATE_BASE_PORT=str(cfg.engine_state_base_port),
         KVCOMPASS_SSD_ENABLED="0" if phase == "measure" else "1",
+        KVCOMPASS_STORE_ROUTING=routing,
         KVCOMPASS_ACTIVE_PASSTHROUGH="1" if phase == "measure" else "0",
         KVCOMPASS_CACHE_REPLACEMENT="native",
         KVCOMPASS_HYBRID_RETENTION="observe",

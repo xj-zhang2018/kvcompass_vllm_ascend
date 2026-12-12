@@ -9,6 +9,8 @@ from prometheus_client.parser import text_string_to_metric_families
 from .cache_pressure import PRESSURE_METRICS, CachePressure
 from .index import DRAM, HBM, NONE, SSD, prefix_keys
 from .load_model import decode_penalty, phase_v2_queue, service_ms
+from .shared_store import extend_shared_prefixes
+from .store_load import STORE_MODES, StoreLoad
 
 
 @dataclass
@@ -27,10 +29,11 @@ class Decision:
     # Per DP rank, disjoint token-equivalents in (HBM, DRAM, SSD) in the matched prefix.
     tier_tokens: list[tuple[int, int, int]] | None = None
     reload_ms: list[float] | None = None
+    store: dict | None = None
 
     def to_dict(self):
         result = asdict(self)
-        for key in ("tier_tokens", "reload_ms"):
+        for key in ("tier_tokens", "reload_ms", "store"):
             if result[key] is None:
                 result.pop(key)
         return result
@@ -61,8 +64,16 @@ def parse_load_metrics(text: str, workers: int, *, pressure=None) -> tuple[list[
 
 
 class RouterPolicy:
-    def __init__(self, cfg, discovery):
+    def __init__(self, cfg, discovery, *, store_routing="baseline"):
         self.cfg, self.discovery = cfg, discovery
+        if store_routing not in STORE_MODES or (store_routing != "baseline" and not cfg.ssd_enabled):
+            raise ValueError("store routing requires calibrated AscendStore tiers and a supported mode")
+        self.store_routing = store_routing
+        self.store_load = None
+        if store_routing in ("phases", "adaptive"):
+            if cfg.load_model != "legacy" or cfg.prefill_reservation_release != "first_token":
+                raise ValueError("store phase scoring requires the first-token legacy calibration")
+            self.store_load = StoreLoad(cfg, adaptive=store_routing == "adaptive")
         self.running = [0.0] * cfg.workers
         self.waiting = [0.0] * cfg.workers
         self.metrics_at = 0.0
@@ -144,7 +155,7 @@ class RouterPolicy:
         return self._lookup(tokens)
 
     def _lookup(
-        self, tokens: list[int], tier_tokens: list[tuple[int, int, int]] | None = None
+        self, tokens: list[int], tier_tokens: list[tuple[int, int, int]] | None = None, store=None
     ) -> tuple[list[int], list[int]]:
         started = time.perf_counter_ns() if self.profile_enabled else 0
         matches, tiers = [0] * self.cfg.workers, [NONE] * self.cfg.workers
@@ -185,14 +196,20 @@ class RouterPolicy:
             tokens, query_lengths, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids
         )
         hashed = time.perf_counter_ns() if started else 0
-        local_prefixes = [0] * self.cfg.workers if self.cfg.ssd_enabled else None
-        matched_keys = [None] * self.cfg.workers if tier_tokens is not None else None
+        shared = self.store_routing != "baseline"
+        candidates = []
+        local_prefixes = [0] * self.cfg.workers if self.cfg.ssd_enabled and not shared else None
+        matched_keys = [None] * self.cfg.workers if tier_tokens is not None and not shared else None
         max_tier = SSD if self.cfg.ssd_enabled else DRAM
         for cut in cuts:
             key = keys[cut]
             packed = self.discovery.index.lookup(key)
+            if shared and packed:
+                candidates.append((cut, key, packed))
             for r in range(self.cfg.workers):
                 tier = (packed >> (2 * r)) & 3
+                if shared and (tier != HBM or cut == len(tokens)):
+                    continue
                 if HBM <= tier <= max_tier and self.discovery.fresh(r):
                     usable = cut
                     if cut == len(tokens):
@@ -214,6 +231,8 @@ class RouterPolicy:
                             for group, size in lookahead[r]
                         ):
                             tier = NONE
+                    if shared and tier != HBM:
+                        continue
                     if self.cfg.ssd_enabled and tier != HBM:
                         tier = self.discovery.external_tier(r, key, local_prefixes[r])
                         if tier == NONE:
@@ -226,7 +245,13 @@ class RouterPolicy:
                         matched_keys[r] = key
                     if local_prefixes is not None and tier == HBM:
                         local_prefixes[r] = cut
-        if tier_tokens is not None:
+        if shared:
+            sources = extend_shared_prefixes(
+                self.discovery, candidates, len(tokens), matches, tiers, tier_tokens
+            )
+            if store is not None:
+                store["external_sources"] = sources
+        elif tier_tokens is not None:
             for r, cut in enumerate(matches):
                 if cut:
                     counts = self.discovery.tier_tokens(
@@ -256,14 +281,19 @@ class RouterPolicy:
             return Decision(
                 None, zero[:], zero[:], zero[:], zero[:], 0.0, "internal", [1.0] * self.cfg.workers
             )
-        q = self.queues()
+        store = dict(mode=self.store_routing) if self.store_routing != "baseline" else None
         tier_tokens = [(0, 0, 0)] * self.cfg.workers if self.cfg.ssd_enabled else None
         if not allow_affinity:
             matches, tiers = [0] * self.cfg.workers, [NONE] * self.cfg.workers
         elif tier_tokens is None:
             matches, tiers = self.lookup(tokens)
         else:
-            matches, tiers = self._lookup(tokens, tier_tokens)
+            matches, tiers = self._lookup(tokens, tier_tokens, store)
+        if self.store_load:
+            q, load = self.store_load.estimate(self, tier_tokens)
+            store.update(load)
+        else:
+            q = self.queues()
         available = [r for r in range(self.cfg.workers) if time.monotonic() >= self.unhealthy_until[r]]
         if not available:
             available = list(range(self.cfg.workers))
@@ -281,6 +311,7 @@ class RouterPolicy:
         scores = []
         forecasts = []
         reloads = []
+        static_reload = []
         for r in range(self.cfg.workers):
             effective = beliefs[r] * matches[r]
             residual = self.cfg.beta_ms_per_token[r] * max(0, len(tokens) - effective)
@@ -288,9 +319,14 @@ class RouterPolicy:
                 reload_ms = self.cfg.gamma_ms_per_token * effective if tiers[r] == DRAM else 0.0
             else:
                 _, dram_tokens, ssd_tokens = tier_tokens[r]
-                reload_ms = beliefs[r] * (
-                    self.cfg.gamma_ms_per_token * dram_tokens + self.cfg.ssd_gamma_ms_per_token * ssd_tokens
-                )
+                dram = self.cfg.gamma_ms_per_token * dram_tokens
+                ssd = self.cfg.ssd_gamma_ms_per_token * ssd_tokens
+                static_reload.append(beliefs[r] * (dram + ssd))
+                if self.store_load:
+                    dp, sp = store["pressure"][r]
+                    dram *= 1 + dp * self.store_load.extra[0]
+                    ssd *= 1 + sp * self.store_load.extra[1]
+                reload_ms = beliefs[r] * (dram + ssd)
             reloads.append(reload_ms)
             forecast = self.cfg.network_ms[r] + q[r] + service_ms(self.cfg, r) + residual + reload_ms
             forecasts.append(forecast)
@@ -320,6 +356,8 @@ class RouterPolicy:
                     - self.lookup_timing_us.get("index_and_holder_scan", 0),
                 ),
             }
+        if store is not None:
+            store["static_reload_ms"] = static_reload
         decision = Decision(
             rank,
             matches,
@@ -333,6 +371,7 @@ class RouterPolicy:
             forecasts if self.cfg.load_model == "calibrated_phase" else None,
             tier_tokens=tier_tokens,
             reload_ms=reloads if self.cfg.cpu_enabled else None,
+            store=store,
         )
         self.engine_forecast = None
         if self.cfg.hbm_load_mode != "off":
@@ -432,12 +471,15 @@ class RouterPolicy:
         if type(rank) is not int or not 0 <= rank < self.cfg.workers:
             raise ValueError("engine progress rank differs")
         self.engine_progress[rank] = snapshot
+        if self.store_load:
+            self.store_load.observe(rank, snapshot, self.phase_entries, self.discovery.ranks[rank])
 
     def engine_progress_status(self):
         now = time.monotonic()
         return [
             dict(
                 available=bool(value and value.get("available")),
+                schema=value.get("schema") if value else None,
                 engine_epoch=value.get("engine_epoch") if value else None,
                 revision=value.get("revision") if value else None,
                 received_age_s=max(0, now - value["received_monotonic"]) if value else None,

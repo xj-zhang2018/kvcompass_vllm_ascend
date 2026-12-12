@@ -106,6 +106,7 @@ def commit_snapshot(discovery, staging, rank):
         discovery.index.set(key, rank, tier)
         discovery.depth_holders[target.key_depths[key]] += 1
     target.recovery_generation = previous.recovery_generation
+    discovery.store_withdrawals.merge(staging.store_withdrawals)
     discovery.ranks[rank] = target
     discovery.counters["snapshot_restored"] += 1
 
@@ -156,7 +157,14 @@ class EngineStateSubscriber:
                 or deadline <= time.monotonic()
             ):
                 raise ValueError("expired or missing MemCache observation deadline")
-            discovery.ranks[self.rank].tier_valid_until = deadline
+            state = discovery.ranks[self.rank]
+            state.tier_valid_until = deadline
+            identity = response.get("store_identity")
+            observed = response.get("tier_observed_at")
+            state.store_identity = identity if isinstance(identity, str) else None
+            state.tier_observed_at = (
+                observed if type(observed) in (int, float) and 0 < observed <= time.monotonic() else 0.0
+            )
         for sequence, events in response["updates"]:
             if type(sequence) is not int or sequence != self.revision + 1:
                 raise ValueError("engine revision is not contiguous")
@@ -212,7 +220,7 @@ class EngineStateSubscriber:
             self.on_progress(
                 self.rank,
                 dict(
-                    response["progress"],
+                    response.get("progress") or {"available": False, "reason": "no progress sample"},
                     engine_epoch=self.epoch,
                     layout_sha256=contract_digest(self.contract),
                     registry=response.get("registry"),
