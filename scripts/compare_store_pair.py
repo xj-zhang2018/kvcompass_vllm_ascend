@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from store_reference import read_profile
-from summarize_store_trial import V3_DATASETS, summarize
+from summarize_store_trial import V3_DATASETS, media_receipt, summarize
 
 
 def dataset_digest(run):
@@ -56,10 +56,22 @@ def compare(adaptive, offonly, dataset, *, require_throughput=False):
     elif hashes[0] != hashes[1]:
         issues.append("数据集 SHA-256 不一致")
 
+    try:
+        left = media_receipt(adaptive)
+        right = media_receipt(offonly, offonly=True)
+    except (OSError, ValueError, AttributeError):
+        return False, "物理存储配置回执无效，未计算收益"
+    if (left is None) != (right is None):
+        issues.append("缺少同档物理存储配置回执，不能正式对比")
+    elif left and any(left[k] != right[k] for k in ("mode", "config_sha256")):
+        return False, "两臂的存储模式或物理配置 SHA-256 不一致，未计算收益"
+
     new, base = metrics(adaptive), metrics(offonly)
     change = [(n - b) * 100 / b for n, b in zip(new, base)]
     verdict = "仅趋势，非同口径" if issues else "执行配置和数据集摘要一致"
     lines = [f"【{dataset} 单轮，{verdict}】", *issues]
+    if left and right:
+        lines.append(f"存储模式 {left['mode']}，两臂物理配置摘要一致")
     for name, values in (("offonly", base), ("adaptive", new)):
         lines.append(f"{name}　TTFT {values[0]} ms，TPOT {values[1]} ms，吞吐 {values[2]} tok/s")
     lines.append(

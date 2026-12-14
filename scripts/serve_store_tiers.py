@@ -7,10 +7,16 @@ from pathlib import Path
 
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.store_load import STORE_MODES
+from kvcompass_ascend.store_media import DIGEST_ENV, FULL, MODE_ENV, REDUCED
 
 
-def launch(phase, path, run):
+def launch(phase, path, run, *, media=None, offonly=False):
     env = dict(os.environ)
+    # An inherited experiment must never change a regular three-tier launch.
+    env.pop(MODE_ENV, None)
+    env.pop(DIGEST_ENV, None)
+    if (media or offonly) and (phase != "active" or media not in (*REDUCED, FULL)):
+        raise ValueError("select a verified physical mode for active trials only")
     cfg = Config.load(path) if path else Config()
     if phase != "bootstrap":
         if not path or not cfg.affinity_enabled or not cfg.engine_state_offload:
@@ -77,6 +83,29 @@ def launch(phase, path, run):
         KV_TRANSFER_CONFIG=json.dumps(transfer),
         KVCOMPASS_KV_EVENTS_CONFIG=json.dumps(dict(enable_kv_cache_events=False, publisher="null")),
     )
+    if media:
+        from store_media_check import MANIFEST, current
+
+        receipt = json.loads((run / MANIFEST).read_text())
+        if receipt != dict(current(media), arm="offonly" if offonly else "adaptive"):
+            raise ValueError("store media preflight receipt changed")
+        if offonly:
+            # Same connector, same graph and MTP settings. No KVCompass
+            # routing, Inspect scheduler, EngineState or KV event injection.
+            for key in list(env):
+                if key.startswith("KVCOMPASS_") and key != "KVCOMPASS_API_HOST":
+                    del env[key]
+            env.update(
+                KVCOMPASS_INPROCESS_MODE="off",
+                KVCOMPASS_OBSERVE_EVENTS="0",
+                KVCOMPASS_ENGINE_STATE_ENABLED="0",
+            )
+            return env
+        if routing != "adaptive":
+            raise ValueError("explicit media trials require adaptive routing")
+        if media in REDUCED:
+            env[MODE_ENV] = media
+            env[DIGEST_ENV] = receipt["config_sha256"]
     if path:
         env["KVCOMPASS_INPROCESS_CONFIG"] = str(Path(path).resolve())
     if mode == "active" and "VLLM_PLUGINS" in env:
@@ -90,6 +119,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("bootstrap", "measure", "active"))
     parser.add_argument("--config")
+    parser.add_argument("--media", choices=(*REDUCED, FULL))
+    parser.add_argument("--offonly", action="store_true")
     parser.add_argument("--run", required=True)
     args, extra = parser.parse_known_args()
     if extra and extra[0] != "--":
@@ -106,7 +137,9 @@ def main():
         if args.config:
             check_calibration(profile, args.config)
         extra = ["--", *configure(profile, os.environ)]
-    env = launch(args.phase, args.config, args.run)
+    if (args.media or args.offonly) and not reference:
+        parser.error("explicit media trials require a verified v3 execution reference")
+    env = launch(args.phase, args.config, args.run, media=args.media, offonly=args.offonly)
     if reference:
         (Path(args.run) / RECEIPT).write_text(json.dumps(profile, indent=2))
     hash_algo = env.get("PREFIX_CACHING_HASH_ALGO", "sha256")

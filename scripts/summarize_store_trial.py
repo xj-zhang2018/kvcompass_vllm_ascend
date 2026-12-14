@@ -11,7 +11,10 @@ from pathlib import Path
 from analyze_router_log import distribution
 from audit_store_routing import aisbench_evidence, assess, is_count, selected
 from prometheus_client.parser import text_string_to_metric_families
+from store_media_check import MANIFEST, verify_logs
 from store_reference import read_profile
+
+from kvcompass_ascend.store_media import FULL, REDUCED, receipt_digest
 
 # Fixture sizes are the v3 experiment protocol; never derive routing from dataset names.
 V3_DATASETS = {
@@ -166,14 +169,113 @@ def load(run, name):
     return json.loads((run / name).read_text(encoding="utf-8"))
 
 
+def media_receipt(run, *, offonly=False):
+    """The physical pool config digest is distinct from the router calibration digest."""
+    if not (run / MANIFEST).exists():
+        return None
+    receipt = load(run, MANIFEST)
+    fields = {k: v for k, v in receipt.items() if k not in ("arm", "config_sha256")}
+    if (
+        receipt.get("arm") != ("offonly" if offonly else "adaptive")
+        or receipt.get("mode") not in (*REDUCED, FULL)
+        or not {"hbm_bytes", "dram_bytes", "media", "storage", "protocol"} <= fields.keys()
+        or receipt.get("config_sha256") != receipt_digest(fields)
+    ):
+        raise ValueError("invalid store media receipt")
+    return receipt
+
+
+def check_media(receipt, rows, status, report, business, workers, lines, issues):
+    """Audit every candidate, including ones rejected by admission or native fallback."""
+    start = next(row for row in rows if row["type"] == "start")
+    mode = receipt["mode"] if receipt else FULL
+    if any(s.get("store_media_mode", FULL) != mode for s in (start, status)):
+        issues.append("存储模式与启动回执、服务状态或日志不符")
+        return
+    if mode == FULL:
+        return  # Preserve the original three-tier protocol and historical summaries.
+    if any(s.get("store_media_config_sha256") != receipt["config_sha256"] for s in (start, status)):
+        issues.append("存储池配置摘要与启动回执不符")
+    if report["engine_state"]["errors_by_rank"] or report["routing"]["fallback_reasons"].get("stale_events"):
+        issues.append("补测发生状态异常或 stale_events 回退")
+
+    enabled = 1 if mode == "hbm" else 2
+
+    def feedback_ok(data):
+        counts = data.get("feedback_by_tier")
+        return (
+            isinstance(counts, list)
+            and len(counts) == 2
+            and all(map(is_count, counts))
+            and not any(counts[enabled - 1 :])
+        )
+
+    bad_feedback = not feedback_ok(status["store_load"])
+    selected_totals = [0, 0, 0]
+    audited = 0
+    for dispatch in business:
+        decision = dispatch.get("decision")
+        if decision is None and dispatch["routing_mode"] == "native":
+            continue  # A pre-scoring fallback has no candidates.
+        tiers = (decision or {}).get("tier_tokens")
+        store = record_store(dispatch)
+        if (
+            store.get("mode") != "adaptive"
+            or not isinstance(tiers, list)
+            or len(tiers) != workers
+            or not all(
+                isinstance(t, list)
+                and len(t) == 3
+                and all(map(is_count, t))
+                and sum(t) <= dispatch["prompt_tokens"]
+                and not any(t[enabled:])
+                for t in tiers
+            )
+        ):
+            issues.append("补测候选分层预测缺失、无效或包含禁用层")
+            break
+        bad_feedback |= not feedback_ok(store)
+        audited += 1
+        for i, count in enumerate(tiers[dispatch["dispatch_rank"]]):
+            selected_totals[i] += count
+    if bad_feedback:
+        issues.append("补测回载调价反馈缺失、无效或包含禁用层")
+    refreshes = [
+        ((rank or {}).get("registry") or {}).get("tier_refresh") or {}
+        for rank in status.get("engine_progress", [])
+    ]
+    samples = [
+        sum(stats.get("readable_samples_" + label, 0) for stats in refreshes)
+        for label in ("store_hbm", "cpu", "ssd")
+    ]
+    if any(samples[enabled:]):
+        issues.append("池目录出现禁用层的可读副本")
+    lines.append(
+        f"池内可读键采样 HBM/DRAM/SSD {samples}（含跨轮询重复，非命中数）"
+        + ("" if any(samples) else "，未观测到可读副本，需核实池写入与淘汰")
+    )
+    # Actual external completions do not identify the medium and may include pool HBM.
+    lines.append(
+        f"存储模式 {mode}，业务预测覆盖 {audited}/{len(business)}，"
+        f"实际落点预测 token 本地 HBM/DRAM/SSD {selected_totals}，"
+        "实际外池命中按连接器合计，可能含池内 HBM"
+    )
+
+
 def execution(run, offonly, lines, issues):
     log = run / ("deploy.log" if offonly else "vllm.log")
     with log.open(encoding="utf-8", errors="replace") as stream:
-        if any(
-            "due to KV load failure" in line or "Failed to get " in line and "keys out of" in line
-            for line in stream
-        ):
+        explicit = (run / MANIFEST).is_file()
+        load_failed = put_failed = False
+        for line in stream:
+            if "due to KV load failure" in line or "Failed to get " in line and "keys out of" in line:
+                load_failed = True
+            if explicit and "Failed to put " in line and "keys out of" in line:
+                put_failed = True
+        if load_failed:
             issues.append("KV 回载失败")
+        if put_failed:
+            issues.append("KV 外池写入失败")
     profile = read_profile(log)
     spec = profile["speculative_config"]
     graph = profile["compilation_config"].get("cudagraph_mode", "NONE")
@@ -400,7 +502,7 @@ def admission_lines(business, finished, fallbacks):
         )
 
 
-def routing(run, window, expected, tokens, concurrency, workers, lines, issues):
+def routing(run, window, expected, tokens, concurrency, workers, lines, issues, *, receipt=None):
     status = load(run, "status.json")
     if (
         status["mode"] != "active"
@@ -452,6 +554,7 @@ def routing(run, window, expected, tokens, concurrency, workers, lines, issues):
     counters = Counter()
     first = {r["request_id"]: r["monotonic_ns"] for r in rows if r["type"] == "first_token"}
     business = [d for d in dispatch if d["request_id"] not in warmup]
+    check_media(receipt, rows, status, report, business, workers, lines, issues)
     for i, d in enumerate(business):
         f = finished[d["request_id"]]
         local, external = f["actual_local_cached_tokens"], f["actual_external_cached_tokens"]
@@ -515,6 +618,18 @@ def summarize(
         if (run / "commit.txt").exists() and commit and (run / "commit.txt").read_text().strip() != commit:
             issues.append("运行版本和提交号不同")
         workers = execution(run, offonly, lines, issues)
+        stage = "存储模式、实验臂或物理配置摘要"
+        receipt = media_receipt(run, offonly=offonly)
+        if receipt:
+            stage = "存储池实际分配或服务执行凭证"
+            verify_logs(run, receipt, offonly=offonly)
+            lines.append(
+                f"MemCache 实际分配 HBM/DRAM {receipt['hbm_bytes'] / 2**30:g}/"
+                f"{receipt['dram_bytes'] / 2**30:g} GiB，media={receipt['media']}，"
+                f"storage.enabled={str(receipt['storage']).lower()}"
+            )
+            if offonly:
+                lines.append(f"纯卸载存储模式 {receipt['mode']}，物理分配与执行凭证已核对")
         stage = "AISBench 日志及结果行"
         window, concurrency = client(run, expected, tokens, lines, issues)
         if expected_concurrency is not None and concurrency != expected_concurrency:
@@ -523,7 +638,7 @@ def summarize(
         server(run, workers, expected + window["warmup_count"], tokens, lines, issues)
         if not offonly:
             stage = "调度状态、原始请求日志及审计"
-            routing(run, window, expected, tokens, concurrency, workers, lines, issues)
+            routing(run, window, expected, tokens, concurrency, workers, lines, issues, receipt=receipt)
     except (OSError, ValueError, OverflowError, KeyError, TypeError, IndexError, AttributeError, csv.Error):
         # Only bounded, non-sensitive diagnostics are pasted back to the developer.
         issues.append(f"{stage}缺失或异常")

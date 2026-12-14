@@ -265,7 +265,11 @@ class StoreLoad:
             # a long tail prefill. An unknown medium cannot train either tier.
             dram, ssd = entry.get("store_tokens", (0, 0))
             if row and row["phase"] == "loading" and (replay or row["external_tokens"] != dram + ssd):
-                io[r] += row["external_tokens"] * cfg.gamma_ms_per_token
+                # With an HBM-only pool, the connector may still be copying
+                # a remote replica. Reserve equivalent recompute work until it
+                # completes, without inventing DRAM bandwidth or training a tier.
+                rate = cfg.beta_ms_per_token[r] if policy.local_hbm_only else cfg.gamma_ms_per_token
+                io[r] += row["external_tokens"] * rate
                 continue
             pending[r][0] += dram
             pending[r][1] += ssd

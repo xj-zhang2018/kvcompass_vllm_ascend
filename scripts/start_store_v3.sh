@@ -3,8 +3,25 @@
 # dataset run a single trial in exactly the same shell environment.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-if [[ $# != 1 && $# != 3 ]]; then
-    echo 'usage: bash scripts/start_store_v3.sh NEW_RUN [AISBENCH_DIR V3_DATASET]' >&2
+media=()
+arm=()
+stop_after=0
+log=vllm.log
+if [[ ${1:-} == --media && $# -ge 2 ]]; then
+    media=(--media "$2")
+    shift 2
+    if [[ ${1:-} == --offonly ]]; then
+        arm=(--offonly)
+        log=deploy.log
+        shift
+    fi
+    if [[ ${1:-} == --stop-after-benchmark ]]; then
+        stop_after=1
+        shift
+    fi
+fi
+if [[ $# != 3 && ( $# != 1 || $stop_after == 1 ) ]]; then
+    echo 'usage: bash scripts/start_store_v3.sh [--media hbm|hbm-dram|hbm-dram-ssd [--offonly] [--stop-after-benchmark]] NEW_RUN [AISBENCH_DIR V3_DATASET]' >&2
     exit 2
 fi
 export RUN
@@ -41,27 +58,62 @@ export SPECULATIVE_CONFIG='{"method":"mtp","num_speculative_tokens":3,"enforce_e
 unset VLLM_PLUGINS KV_TRANSFER_CONFIG KVCOMPASS_INPROCESS_MODE KVCOMPASS_INPROCESS_CONFIG \
   KVCOMPASS_INPROCESS_LOG KVCOMPASS_INPROCESS_STATUS KVCOMPASS_ACTIVE_DISABLE_FILE \
   KVCOMPASS_RECOVERY_REQUEST_FILE KVCOMPASS_KV_EVENTS_CONFIG
+unset KVCOMPASS_STORE_MEDIA_MODE KVCOMPASS_STORE_MEDIA_SHA256
 export KVCOMPASS_STORE_ROUTING=adaptive
 export KVCOMPASS_STORE_REFERENCE_LOG="$WORK/bootstrap/vllm.log"
 export CFG="$WORK/active.json"
 python scripts/store_reference.py --reference "$KVCOMPASS_STORE_REFERENCE_LOG" \
   --config "$CFG" --check-env
+if (( ${#media[@]} )); then
+    python scripts/store_media_check.py prepare --run "$RUN" "${media[@]}" "${arm[@]}"
+fi
 printf '%s\n' "$COMMIT" > "$RUN/commit.txt"
 echo "RUN=$RUN"
 setsid python scripts/serve_store_tiers.py active --config "$CFG" --run "$RUN" \
-  </dev/null >"$RUN/vllm.log" 2>&1 &
-echo "$!" >"$RUN/service.pid"
+  "${media[@]}" "${arm[@]}" </dev/null >"$RUN/$log" 2>&1 &
+service_pid=$!
+echo "$service_pid" >"$RUN/service.pid"
+if (( stop_after )); then
+    # Only signal this shell's own live job. Do not trust an old pid file or
+    # kill processes by name/port. A failed trial must also release its server.
+    stop_trial_server() {
+        local exit_code=$? j
+        trap - EXIT
+        if jobs -pr | grep -Fxq "$service_pid"; then
+            kill -TERM "$service_pid" 2>/dev/null || true
+            for ((j=0; j<180; j++)); do
+                if ! kill -0 "$service_pid" 2>/dev/null; then break; fi
+                sleep 1
+            done
+            if kill -0 "$service_pid" 2>/dev/null; then
+                echo "本轮服务仍在退出，请保留现场并暂停切换池配置。RUN=$RUN" >&2
+                exit 1
+            fi
+            wait "$service_pid" 2>/dev/null || true
+        fi
+        if curl --noproxy '*' -s --max-time 2 http://127.0.0.1:8811/health >/dev/null; then
+            echo "8811 仍有服务，请暂停切换池配置。" >&2
+            exit 1
+        fi
+        exit "$exit_code"
+    }
+    trap stop_trial_server EXIT
+fi
 for ((i=0;i<1500;i++)); do
-  kill -0 "$(cat "$RUN/service.pid")" || { tail -60 "$RUN/vllm.log"; exit 1; }
+  kill -0 "$(cat "$RUN/service.pid")" || { tail -60 "$RUN/$log"; exit 1; }
   if curl --noproxy '*' -fs --max-time 2 http://127.0.0.1:8811/health >/dev/null; then break; fi
   sleep 1
 done
-python scripts/check_store_service.py --config "$CFG" --run "$RUN" \
-  --expect-routing adaptive --before-benchmark
+if (( ${#arm[@]} )); then
+    python scripts/store_media_check.py verify --run "$RUN" --offonly
+else
+    python scripts/check_store_service.py --config "$CFG" --run "$RUN" \
+      --expect-routing adaptive --before-benchmark
+fi
 curl --noproxy '*' -fsS http://127.0.0.1:8811/health
 curl --noproxy '*' -fsS http://127.0.0.1:8811/v1/models
-cat "$RUN/execution-verified.json"
+if (( ! ${#arm[@]} )); then cat "$RUN/execution-verified.json"; fi
 echo
 if [[ $# == 3 ]]; then
-    bash scripts/bench_store_hit50.sh "$RUN" "$2" "$3"
+    bash scripts/bench_store_hit50.sh "${arm[@]}" "$RUN" "$2" "$3"
 fi

@@ -193,6 +193,7 @@ class InProcessRuntime:
         self.preemptions_seen = {}
         self.emit(
             "start",
+            **self.discovery.media_scope,
             store_routing=self.policy.store_routing,
             config_sha256=cfg.fingerprint(),
             audit=audit,
@@ -687,6 +688,7 @@ class InProcessRuntime:
             "engine_state_enabled": self.cfg.engine_state_enabled,
             "engine_state_offload": self.cfg.engine_state_offload,
             "ssd_enabled": self.cfg.ssd_enabled,
+            **self.discovery.media_scope,
             "store_routing": self.policy.store_routing,
             "store_load": self.policy.store_load.status() if self.policy.store_load else None,
             "store_confidence": self.policy.store_confidence.status()

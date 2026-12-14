@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -351,14 +352,17 @@ def test_fail_fast_v3_dataset_selection(trial, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "name,folder,expected",
+    "name,folder,expected,arm",
     [
-        ("hit80", "32k_228", 228),
-        ("hit50", "32k_233_hit50_mean20", 233),
-        ("hit30", "32k_190_hit30_mean20", 190),
+        ("hit80", "32k_228", 228, "adaptive"),
+        ("hit50", "32k_233_hit50_mean20", 233, "adaptive"),
+        ("hit30", "32k_190_hit30_mean20", 190, "adaptive"),
+        ("hit80", "32k_228", 228, "offonly"),
     ],
 )
-def test_single_bench_command_uses_actual_dataset_and_keeps_client_clean(tmp_path, name, folder, expected):
+def test_single_bench_command_uses_actual_dataset_and_keeps_client_clean(
+    tmp_path, name, folder, expected, arm
+):
     runner = Path(__file__).resolve().parents[1] / "scripts" / "bench_store_hit50.sh"
     ds = tmp_path / folder / "gsm8k.jsonl"
     ds.parent.mkdir()
@@ -373,7 +377,7 @@ def test_single_bench_command_uses_actual_dataset_and_keeps_client_clean(tmp_pat
         dst.write_text("#!/bin/sh\nset -eu\n" + source + "\n")
         dst.chmod(0o755)
 
-    stub("curl", "echo sample")
+    stub("curl", 'echo "$@" >> "$TMP_TOOLS/requests"; echo sample')
     stub("sleep", 'test "$1" = 30')
     stub("git", "echo abcdef0")
     stub(
@@ -387,7 +391,8 @@ echo 'fake AISBench'
         "python",
         """case "$1" in
     -) exec "$REAL_PYTHON" "$@" ;;
-    scripts/check_store_service.py) exit 0 ;;
+    scripts/check_store_service.py) echo "$@" > "$TMP_TOOLS/service.args" ;;
+    scripts/store_media_check.py) echo "$@" > "$TMP_TOOLS/media.args"; test ! -f "$TMP_TOOLS/fail-media" ;;
     scripts/audit_store_routing.py) echo "$@" > "$TMP_TOOLS/audit.args"; echo '{}' ;;
     scripts/summarize_store_trial.py) echo "$@" > "$TMP_TOOLS/summary.args"; echo OK ;;
     *) exit 1 ;;
@@ -401,11 +406,19 @@ esac""",
         TMP_TOOLS=str(tools),
     )
     env["PYTHONPATH"] = str(runner.parents[1] / "src") + os.pathsep + env.get("PYTHONPATH", "")
-    startup_status = {"inflight_producers": 0, "store_confidence": {"pool_verified": True}}
     (run / "commit.txt").write_text("abcdef0")
-    (run / "status.json").write_text(json.dumps(startup_status))
-    for p in ("vllm.log", "execution-reference.json", "execution-verified.json", "journal.jsonl"):
-        (run / p).touch()
+    offonly = arm == "offonly"
+    cli = ["--offonly"] if offonly else []
+    if name == "hit80":
+        (run / "store-media.json").write_text(json.dumps(dict(mode="hbm", config_sha256="a" * 64)))
+    if offonly:
+        (run / "deploy.log").write_text("vLLM")
+        (run / "execution-reference.json").write_text("{}")
+    else:
+        startup_status = {"inflight_producers": 0, "store_confidence": {"pool_verified": True}}
+        (run / "status.json").write_text(json.dumps(startup_status))
+        for p in ("vllm.log", "execution-reference.json", "execution-verified.json", "journal.jsonl"):
+            (run / p).touch()
     (client / "config.py").write_text('OUTPUT_DIR = "original"\n')
     (client / "aisbench_test.py").write_text("# fake")
     before = {p: p.read_bytes() for p in client.iterdir()}
@@ -414,20 +427,41 @@ esac""",
         return subprocess.run(["bash", runner, *args], env=env, capture_output=True, text=True, timeout=12)
 
     assert invoke("--check-dataset", ds).stdout.strip() == f"{name} {expected}"
-    result = invoke(run, client, ds)
+    if offonly:
+        (run / "journal.jsonl").touch()
+        assert invoke(*cli, run, client, ds).returncode != 0
+        (run / "journal.jsonl").unlink()
+        (tools / "fail-media").touch()
+        assert invoke(*cli, run, client, ds).returncode != 0
+        (tools / "fail-media").unlink()
+        assert not (run / "bench.started").exists() and not (tools / "test.args").exists()
+    result = invoke(*cli, run, client, ds)
     assert result.returncode == 0, result.stderr
     assert (tools / "test.args").read_text().strip() == (
         f"4500 python aisbench_test.py --test_type stream --dataset {ds.resolve()} "
         "--concurrency 64 --output_len 512 --dp 4 --npu_num 8"
     )
-    for script in ("summary", "audit"):
+    for script in ("summary",) if offonly else ("summary", "audit"):
         command = (tools / f"{script}.args").read_text()
         assert f"--expected-requests {expected}" in command and "--output-tokens 512" in command
     assert f"--dataset-label {name}" in (tools / "summary.args").read_text()
-    assert len(list(out.glob(f"{name}_adaptive.*"))) == 1
+    assert ("--offonly" in (tools / "summary.args").read_text()) == offonly
+    assert len(list(out.glob(f"{name}_{arm}.*"))) == 1
     assert before == {p: p.read_bytes() for p in client.iterdir()}
     assert (run / "evidence.tgz").is_file() and (run / "summary.txt").read_text() == "OK\n"
-    assert invoke(run, client, ds).returncode != 0
+    with tarfile.open(run / "evidence.tgz") as archive:
+        files = set(archive.getnames())
+    assert ("store-media.json" in files) == (name == "hit80")
+    assert "execution-reference.json" in files
+    assert ("deploy.log" in files) == offonly
+    assert ("journal.jsonl" in files) != offonly
+    if offonly:
+        assert (tools / "media.args").read_text().strip().endswith(f"verify --run {run.resolve()} --offonly")
+        assert "127.0.0.1:8811/health" in (tools / "requests").read_text()
+        assert not (tools / "service.args").exists() and not (tools / "audit.args").exists()
+    else:
+        assert "--expect-routing adaptive --before-benchmark" in (tools / "service.args").read_text()
+    assert invoke(*cli, run, client, ds).returncode != 0
 
 
 def test_partial_hit_does_not_validate_a_deeper_forecast(trial):

@@ -264,7 +264,11 @@ def producer_hint(policy, decision, view, signature, prompt_tokens, *, deadline_
                     continue
                 # Predicted locality cannot spend a Decode advantage a second time.
                 gap += max(0.0, backlog[rank] - backlog[winner])
-            allowance = min(cfg.gamma_ms_per_token, cfg.beta_ms_per_token[rank]) * data["credit_tokens"]
+            # A local-only producer can save prefill, not a DRAM transfer.
+            beta = cfg.beta_ms_per_token[rank]
+            allowance = (beta if policy.local_hbm_only else min(cfg.gamma_ms_per_token, beta)) * data[
+                "credit_tokens"
+            ]
             if gap > allowance:
                 hint["reason"] = "queue_cost"
                 continue

@@ -116,7 +116,7 @@ def add_descriptor(discovery, rank, record):
     tokens, media = record["tokens"], record["media"]
     if group not in discovery.cfg.group_modes or name is None or name == parent:
         raise ValueError("invalid snapshot descriptor")
-    allowed = {"GPU", "CPU", "SSD"} if discovery.cfg.ssd_enabled else {"GPU"}
+    allowed = discovery.allowed_media if discovery.cfg.ssd_enabled else {"GPU"}
     if not isinstance(media, list) or set(media) - allowed or not tokens:
         raise ValueError("snapshot contains unsupported state")
     token_bytes(tokens)
@@ -157,6 +157,9 @@ class EngineStateSubscriber:
         self.contract = self.layout_sha256 = self.execution = None
 
     def verify(self, response):
+        scope = self.discovery.media_scope
+        if any(response.get(k) != scope.get(k) for k in ("store_media_mode", "store_media_config_sha256")):
+            raise LayoutContractMismatch(f"rank {self.rank} differs from configured Store media")
         contract = response["contract"]
         if response.get("contract_sha256") != contract_digest(contract):
             raise ValueError("layout contract digest differs")

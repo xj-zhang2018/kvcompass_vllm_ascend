@@ -526,6 +526,7 @@ class EngineRegistry:
             if kind == "hello":
                 return {
                     **result,
+                    **getattr(self.tier_observer, "media_scope", {}),
                     "execution": self.layout.get("execution"),
                     "contract": self.contract,
                     "contract_sha256": contract_digest(self.contract),

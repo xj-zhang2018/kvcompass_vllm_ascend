@@ -2,6 +2,8 @@
 
 分支 `kvcompass_zxj` 面向 vLLM / vLLM-Ascend 0.30、AscendStoreConnector 和 MemCache 分层池，对外推理 API 使用 **8811**。首次可在独占测试池中采集 HBM、DRAM、SSD 实测数据，生成绑定本机布局和回载代价的配置，再启动主动选路。[首次部署与三级回载校准](docs/36_vllm_030_store_tiers.md)
 
+[仅 HBM、HBM + DRAM、三级池的选路与同池配对测试](docs/37_store_media_modes.md)覆盖 v3 生产启动、分档补测、物理内存核对和文本回传。
+
 ## 早期版本与实验记录
 
 本目录包含论文与源码解读、面向昇腾 910B4 单机 8 卡的发现与路由实现。Qwen3.5-9B / DP4×TP2 已有业务收益。Qwen3.8-27B-W8A8 改为 DP2×TP4 后，80% 数据集 V5 对同条件 native 的单轮输出吞吐 +145.1%，50%/30% 未取得净收益。BF16 DP2×TP4 已有两次 80% 配对，均无路由收益。原测试后端使用 vllm-ascend 0.30.0、torch 2.10.0+cpu / torch_npu 2.10.0.post7。

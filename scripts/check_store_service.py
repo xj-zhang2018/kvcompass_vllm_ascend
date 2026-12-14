@@ -70,6 +70,10 @@ def main():
         verify_run(args.run, json.loads(reference.read_text()))
     elif args.before_benchmark:
         raise SystemExit("pre-benchmark verification requires KVCOMPASS_STORE_REFERENCE_LOG at launch")
+    if (args.run / "store-media.json").exists() or "store_media_mode" in status:
+        from store_media_check import verify
+
+        print(json.dumps(verify(args.run, status=status)), flush=True)
     routing = status.get("store_routing", "baseline")
     if args.expect_routing and routing != args.expect_routing:
         raise SystemExit(f"expected {args.expect_routing} routing, got {routing}")

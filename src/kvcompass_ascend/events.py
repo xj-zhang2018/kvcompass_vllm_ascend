@@ -19,6 +19,7 @@ from zmq.utils.monitor import recv_monitor_message
 
 from .index import DRAM, HBM, NONE, SSD, digest_key, new_digest, token_bytes
 from .shared_store import StoreWithdrawals
+from .store_media import allowed_media, media_scope
 
 LOG = logging.getLogger(__name__)
 END_SEQ = b"\xff" * 8
@@ -82,6 +83,8 @@ class Discovery:
         self.depth_holders: Counter[int] = Counter()
         self.on_invalidate = on_invalidate
         self.require_layout = require_layout
+        self.media_scope = media_scope() if require_layout and cfg.ssd_enabled else {}
+        self.allowed_media = allowed_media(self.media_scope)
         self.invalidations = [Counter() for _ in range(cfg.workers)]
         self.last_invalidations = [None] * cfg.workers
         self.state_failures = [Counter() for _ in range(cfg.workers)]
@@ -188,6 +191,8 @@ class Discovery:
         # The publisher can merge connector events into this batch. Their group metadata
         # need not follow the local HBM schema.
         medium = event.get("medium")
+        if self.media_scope and medium in ("CPU", "SSD") and medium not in self.allowed_media:
+            raise ValueError("engine event outside configured Store media")
         if (
             medium not in ("GPU", "CPU", "SSD")
             or (medium == "SSD" and not self.cfg.ssd_enabled)

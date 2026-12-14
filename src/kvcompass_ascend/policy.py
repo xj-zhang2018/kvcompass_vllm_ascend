@@ -78,6 +78,7 @@ class RouterPolicy:
         if store_routing not in STORE_MODES or (store_routing != "baseline" and not cfg.ssd_enabled):
             raise ValueError("store routing requires calibrated AscendStore tiers and a supported mode")
         self.store_routing = store_routing
+        self.local_hbm_only = getattr(discovery, "media_scope", {}).get("store_media_mode") == "hbm"
         self.store_load = None
         if store_routing in ("phases", "adaptive"):
             if cfg.load_model != "legacy" or cfg.prefill_reservation_release != "first_token":
@@ -276,7 +277,12 @@ class RouterPolicy:
                         local_prefixes[r] = cut
         if shared:
             sources = extend_shared_prefixes(
-                self.discovery, candidates, len(tokens), matches, tiers, tier_tokens
+                self.discovery,
+                () if self.local_hbm_only else candidates,
+                len(tokens),
+                matches,
+                tiers,
+                tier_tokens,
             )
             if store is not None:
                 store["external_sources"] = sources

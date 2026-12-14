@@ -1,0 +1,138 @@
+"""Check an already configured MemCache pool, never mutate the pool or backend."""
+
+import argparse
+import ast
+import importlib.util
+import json
+import os
+from pathlib import Path
+
+from prepare_store_media import read_allocations
+from store_reference import RECEIPT, compare, read_profile
+
+from kvcompass_ascend.store_media import FULL, REDUCED, pool_config
+
+MANIFEST = "store-media.json"
+LOCAL = "/usr/local/memcache_hybrid/latest/config/mmc-local.conf"
+BACKEND = Path("distributed/kv_transfer/kv_pool/ascend_store/backend/memcache_backend.py")
+
+
+def installed_backend():
+    spec = importlib.util.find_spec("vllm_ascend")
+    paths = list(spec.submodule_search_locations or ()) if spec else []
+    if len(paths) != 1:
+        raise ValueError("cannot identify a unique vllm_ascend package")
+    return Path(paths[0]) / BACKEND
+
+
+def allocation_medium(path):
+    """Require the exact 0.30 call site, not a comment or a different batch_alloc."""
+    tree = ast.parse(path.read_bytes())
+    calls = [
+        call
+        for cls in tree.body
+        if isinstance(cls, ast.ClassDef) and cls.name == "MemcacheBackend"
+        for method in cls.body
+        if isinstance(method, ast.FunctionDef) and method.name == "batch_alloc"
+        for call in ast.walk(method)
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "self.store.batch_alloc"
+    ]
+    if len(calls) == 1 and len(calls[0].args) == 4 and not calls[0].keywords:
+        keys, sizes, medium, lease = calls[0].args
+        if (
+            isinstance(medium, ast.Constant)
+            and type(medium.value) is int
+            and [ast.unparse(n) for n in (keys, sizes, lease)] == ["keys", "sizes", "lease_ttl_ms"]
+        ):
+            return medium.value
+    raise ValueError("cannot verify MemcacheBackend.batch_alloc media in vLLM-Ascend 0.30")
+
+
+def current(mode):
+    fields = pool_config(os.getenv("MMC_LOCAL_CONFIG_PATH", LOCAL), mode)
+    if allocation_medium(installed_backend()) != fields["media"]:
+        raise ValueError(f"MemcacheBackend.batch_alloc must use media={fields['media']} for {mode}")
+    return fields
+
+
+def prepare(run, mode, offonly):
+    fields = current(mode)
+    # A per-mode offonly reference may have a different local KV block count.
+    # Never borrow the *physical* allocation from a three-tier bootstrap.
+    if not offonly and (run.parent / "media-reference.json").is_file():
+        reference = run.parent / "bootstrap/vllm.log"
+        if read_allocations(reference) != (fields["hbm_bytes"], fields["dram_bytes"]):
+            raise ValueError("same-mode offonly reference has different MemCache allocations")
+    info = dict(fields, arm="offonly" if offonly else "adaptive")
+    with (run / MANIFEST).open("x", encoding="utf-8") as stream:
+        json.dump(info, stream, indent=2)
+    return info
+
+
+def verify(run, *, offonly=False, status=None):
+    info = json.loads((run / MANIFEST).read_text())
+    mode = info["mode"]
+    expected = current(mode)
+    if info != dict(expected, arm="offonly" if offonly else "adaptive"):
+        raise ValueError("pool settings, batch_alloc media or requested arm changed")
+    verify_logs(run, info, offonly=offonly)
+    if not offonly:
+        if status is None:
+            status = json.loads((run / "status.json").read_text())
+        if status.get("store_media_mode", FULL) != mode or (
+            mode in REDUCED and status.get("store_media_config_sha256") != info["config_sha256"]
+        ):
+            raise ValueError("runtime routing mode differs from physical pool")
+    return info
+
+
+def verify_logs(run, info, *, offonly=False):
+    """Repeat the runtime checks from the evidence archive without a live server."""
+    log = run / ("deploy.log" if offonly else "vllm.log")
+    if read_allocations(log) != (info["hbm_bytes"], info["dram_bytes"]):
+        raise ValueError("runtime MemCache HBM/DRAM allocations differ from requested mode")
+    if offonly:
+        if (run / "status.json").exists() or (run / "journal.jsonl").exists():
+            raise ValueError("unexpected router artifacts in pure offload run")
+        with log.open(encoding="utf-8", errors="replace") as stream:
+            if any(
+                "KVCOMPASS_LAYOUT " in line or "kvcompass_ascend.diagnostics.Inspect" in line
+                for line in stream
+            ):
+                raise ValueError("unexpected scheduler in pure offload run")
+        actual = read_profile(log)
+        reference = json.loads((run / RECEIPT).read_text())
+        if not isinstance(reference, dict) or reference.keys() != actual.keys():
+            raise ValueError("incomplete pure offload execution reference")
+        compare(dict(reference, pool_blocks=actual["pool_blocks"]), actual)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("inspect", "prepare", "verify"))
+    parser.add_argument("--run", type=Path)
+    parser.add_argument("--media", choices=(*REDUCED, FULL))
+    parser.add_argument("--offonly", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.action == "inspect":
+            if not args.media or args.run or args.offonly:
+                parser.error("use inspect --media MODE")
+            info = current(args.media)
+        elif not args.run:
+            parser.error("--run is required to prepare or verify a run")
+        elif args.action == "prepare":
+            if not args.media:
+                parser.error("--media is required to prepare a run")
+            info = prepare(args.run, args.media, args.offonly)
+        else:
+            info = verify(args.run, offonly=args.offonly)
+            if args.media and info["mode"] != args.media:
+                parser.error("requested mode differs from the verified receipt")
+        print(json.dumps(info))
+    except (ValueError, OSError, KeyError, SyntaxError, TypeError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

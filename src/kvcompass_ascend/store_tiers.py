@@ -17,6 +17,8 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .store_media import allowed_media, media_scope
+
 LOG = logging.getLogger(__name__)
 READABLE = 1  # MemCache v1.3.x mmc_blob_state.h. ALLOCATED=0, REMOVING=2.
 
@@ -135,6 +137,7 @@ class StoreTierObserver:
         self.close_query = None
         self.keys_for = keys_for
         self.query = query
+        self.media_scope = {}
         self.limit, self.period, self.ttl = limit, period, ttl
         self.deadline = 0.0
         self.published = {}
@@ -214,6 +217,10 @@ class StoreTierObserver:
             stats["last_concurrency"] = workers
             stats["parallel_refreshes"] += int(workers > 1)
             stats["ttl_expirations"] += int(expired)
+            if committed and "observed" in attempt:
+                for tier in ("STORE_HBM", "CPU", "SSD"):
+                    key = "readable_samples_" + tier.lower()
+                    stats[key] = stats.get(key, 0) + attempt["observed"][tier]
             self._stats = stats
 
     def _refresh(self, started, attempt):
@@ -259,6 +266,15 @@ class StoreTierObserver:
                 checked.update(self.query(batches[i]))
                 if paired:
                     checked.update(extra.result())
+
+        if self.media_scope:
+            # Count readable keys per medium per scan, including remote HBM.
+            # A dirty pool invalidates the whole scan before publishing any events.
+            observed = Counter(m for key in all_keys for m in checked[key])
+            permitted = (allowed_media(self.media_scope) - {"GPU"}) | {"STORE_HBM"}
+            if set(observed) - permitted:
+                raise ValueError("MemCache reports readable media outside the selected pool mode")
+            attempt["observed"] = observed
 
         # Registry descriptors are replaced, never mutated in place. Prepare the
         # shard histograms and deltas outside the lock shared with the scheduler.
@@ -410,6 +426,7 @@ def install_store_tier_observer(scheduler, registry):
     timeout = 1.0
     client = httpx.Client(timeout=timeout, trust_env=False)
 
+    scope = media_scope()
     observer = StoreTierObserver(
         registry,
         partial(connector_keys, prefixes),
@@ -424,6 +441,9 @@ def install_store_tier_observer(scheduler, registry):
     identity = json.dumps(
         [rpc, endpoint, prefixes, algo, os.getenv("PYTHONHASHSEED")], sort_keys=True, separators=(",", ":")
     )
+    if scope:
+        observer.media_scope = scope
+        identity += ":" + scope["store_media_config_sha256"]
     observer.store_identity = hashlib.sha256(identity.encode()).hexdigest()
     observer.close_query = client.close
     observer.thread.start()
