@@ -1,6 +1,6 @@
 # 在三种 MemCache 池中验证 KVCompass 调度
 
-**当前实验固定 DRAM 16 GiB。先核对模式 3，再做一对同配置回归。** 模式 1 关闭 DRAM，当前不复跑。模式 2 与模式 1 共用池内 HBM 传输路径，待底层验证通过后再安排。不要使用会把 DRAM 调低的旧切换脚本。KVCompass 在显式 `--media` 测试中只读校验，不修改物理池。
+**三种模式共用一套调度和目录恢复逻辑。** 按实际池配置指定 `--media`，一次启动只绑定一种模式。模式 1 关闭 DRAM，模式 2 和 3 的本轮测试均固定 DRAM 16 GiB。不要使用会把 DRAM 调低的旧切换脚本。KVCompass 在显式 `--media` 测试中只读校验，不修改物理池。
 
 本手册使用 vLLM-Ascend 0.30、MemCache 1.3、同一模型的 v3 校准目录。推理端口 8811。主模型使用 FULL_DECODE_ONLY 图模式，MTP 草稿模型使用 3 个推测 token 和 enforce_eager=true。沿用 DP4、TP2、262144 最大长度、4096 批预算、128 序列上限、0.9 显存利用率和原图捕获尺寸。原 bootstrap 日志提供其余执行参数，实际执行与参考不符时会拒绝压测。
 
@@ -16,6 +16,35 @@
 - 已有 `ssd_enabled` 字段保留分层事件格式、MTP 对齐及检查点完整性校验。物理开关以 MemCache 配置为准。显式指定模式会核对配置、后端调用参数、日志实际分配、调度臂状态和物理配置摘要。两个精简模式另行校验各 DP 的握手、每个候选和回载反馈。池内可读键按轮询和 DP 累计，可重复，不能当作命中量或写入量。
 - `batch_alloc` 的介质参数只能验证该调用点。非逐层写入调用 `batch_put_from_layers`，不通过此 `batch_alloc`。显式补测会检查写入及回载错误。未观察到可读副本时，先查写入和淘汰，不能据此宣称层间复用生效。
 - 模式 1、2 复用原 v3 的计算代价和适用的 DRAM 代价。独立参考只允许随同档 offonly 实测变更 `engine_contract.pool_blocks`。没有重新 fit。模式 2 需同池、同容量的新 offonly。首次校准见[三级部署](36_vllm_030_store_tiers.md)。
+
+## 目录压缩后的恢复
+
+压缩会回收已被淘汰且没有存活后代的块描述。之后到达的检查点可能仍引用这个父块。Store 订阅端将没有完整内容链的分支隔离，继续处理删除和撤销，其他已验证前缀仍可选路。若订阅端曾压缩，则在同一引擎代际、同一轮增量追平时分批补查缺失的父块。每次至多查询 64 个哈希，和请求长度无关。补查只接受无驻留标记的描述符，不授予任何介质的命中。引擎也缺少时等待真实事件补齐，避免反复整库重建。快照过期、环、布局不符、增量断序和租约失效仍会阻止使用不可信的目录。
+
+`quarantined_nodes` 统计各 DP 当前有介质但不能确认内容的节点。`stale_by_rank` 记录回退时是哪一个 DP 在追赶增量、恢复、等待续租或发生了其他失效。一条请求可能涉及多个 DP。旧日志只报告已知的故障分类，未记录的原因不按发生时间推断。
+
+## 已有一对记录时只补失败的调度臂
+
+在原 v3 仓库根目录和原 Python 环境运行。使用上次的两个绝对路径，`WORK` 默认取旧调度目录的父目录。模式 3 使用原校准目录，模式 1、2 使用对应 `prepare_store_media.py` 的输出。保留原始目录，包括 `benchmark-status.json`、`journal.jsonl`、`dataset.sha256` 和启动日志。无需上传文件。若只想离线复核，移除 `--run-if-needed`，此时也可省略 `--ais`、`--dataset`。原轮无效而未补测时返回非零。
+
+下例直接处理模式 3 的 hit80。先按原流程准备独占冷池和空闲的 8811。已有可用的 `OFF`、`RUN`、`AIS` 和 `DS` 时不必重新输入。传给 `--adaptive` 的是原来无效的目录，重复执行时保持相同。还可指定 `--media hbm` 或 `--media hbm-dram`，数据档可选 `--hit hit50` 或 `--hit hit30`，必须匹配实际物理池和原始两臂。
+
+```bash
+(
+  set -euo pipefail
+  export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+  export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf
+  [[ -n ${OFF:-} ]] || read -erp '原 offonly 目录 ' OFF
+  [[ -n ${RUN:-} ]] || read -erp '原 adaptive 目录 ' RUN
+  [[ -n ${AIS:-} ]] || read -erp 'AISBench 客户端目录 ' AIS
+  [[ -n ${DS:-} ]] || read -erp '原 hit80 JSONL 文件 ' DS
+  python -m kvcompass_ascend.installation --source-root "$PWD" --quiet
+  python scripts/resume_store_trial.py --media hbm-dram-ssd --hit hit80 \
+    --offonly "$OFF" --adaptive "$RUN" --ais "$AIS" --dataset "$DS" --run-if-needed --brief
+)
+```
+
+工具核对原始判定、物理回执、数据集 SHA-256、执行配置和校准指纹。原对照有效且调度臂无效时，才调用原 `start_store_v3.sh --stop-after-benchmark` 补一次调度臂。原始无效结果始终排除。新一轮还检查全程状态异常和首次派发后的整目录重建。即使服务最后恢复，出现上述故障也不计算收益。结果中的跨次对照只用于回归判断。工具不会重复拉起同一对记录，异常中断也保留现场。复制终端简报即可，完整结果在 `WORK/hit80.review.<id>/report.txt`。若旧 offonly 失败或缺失，不能用本工具代替有效对照。
 
 ## 先查已有日志
 
@@ -49,7 +78,7 @@ echo "$ORIGINAL"
 
 ## 配对压测
 
-示例只跑已恢复的模式 3 和 hit80。其他档使用 `HIT=hit50` 或 `HIT=hit30`。模式 2 需另外确认池内 HBM 故障已解决并在启动前准备好对应 16 GiB 配置，再使用 `MODE=hbm-dram`。下列命令不会切换池配置。按既有规程分别为两臂准备相同冷池及 MetaService，不向推理接口发送额外请求。
+首次测试或缺少有效对照时使用。按实际物理池指定 `MODE=hbm`、`MODE=hbm-dram` 或 `MODE=hbm-dram-ssd`。其他档使用 `HIT=hit50` 或 `HIT=hit30`。模式 1 的纯卸载已观察到远端 HBM 地址注册错误，模式 2 也可能经过同一传输路径，调度修复不能替代底层验证。下列命令不会切换池配置。按既有规程分别为两臂准备相同冷池及 MetaService，不向推理接口发送额外请求。
 
 ```bash
 MODE=hbm-dram-ssd

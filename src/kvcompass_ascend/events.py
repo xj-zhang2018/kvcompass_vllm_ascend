@@ -71,6 +71,13 @@ class RankEvidence:
         self.removals_since_compaction = 0
         self.compacted = False
         self.unresolved_after_compaction: set[str] = set()
+        # Only absent descriptor roots get a one-shot lookup. Children remain
+        # in the normal graph (including removals), without a digest or tier.
+        self.missing_parents: dict[str, None] = {}
+
+    @property
+    def quarantined_nodes(self):
+        return sum(1 for (_, name), node in self.nodes.items() if node.media and name not in self.content)
 
 
 class Discovery:
@@ -151,17 +158,25 @@ class Discovery:
         return sorted(c for c in cuts if c < prompt_len)
 
     def fresh(self, rank: int) -> bool:
+        return self.freshness_issue(rank) is None
+
+    def freshness_issue(self, rank: int) -> str | None:
+        """Same fence for admission and attribution. Never infer a cause from error timing."""
         state = self.ranks[rank]
-        return (
-            not state.recovering
-            and not state.unknown_groups
-            and (not self.require_layout or (state.layout_verified and state.coverage == "complete"))
-            and (
-                not (self.cfg.ssd_enabled and self.require_layout)
-                or time.monotonic() < state.tier_valid_until
-            )
-            and time.monotonic() - state.last_sync <= self.cfg.event_ttl_s
-        )
+        if state.recovering:
+            if state.error_kind:
+                return "suspended" if state.layout_verified else "invalidated"
+            return "catch_up" if state.layout_verified else "bootstrap"
+        if state.unknown_groups:
+            return "unknown_groups"
+        if self.require_layout and not (state.layout_verified and state.coverage == "complete"):
+            return "layout"
+        now = time.monotonic()
+        if self.cfg.ssd_enabled and self.require_layout and not now < state.tier_valid_until:
+            return "tier_lease"
+        if not now - state.last_sync <= self.cfg.event_ttl_s:
+            return "event_ttl"
+        return None
 
     def expire(self) -> None:
         now = time.monotonic()
@@ -177,6 +192,39 @@ class Discovery:
                 and now - max(state.reset_at, state.last_sync) > self.cfg.metadata_ttl_s
             ):
                 self.clear_rank(rank, "metadata_ttl_clear")
+
+    def attach_descriptor(self, rank, ident, node):
+        """Insert a new edge. A late parent can join a branch, never close a cycle."""
+        state = self.ranks[rank]
+        name, parent = ident[1], node.parent
+        if self.require_layout and self.cfg.ssd_enabled and parent is not None:
+            if name in state.children and not any(
+                (group, name) in state.children.get(parent, ()) for group in self.cfg.group_modes
+            ):
+                # Only the newly inserted edge can introduce a cycle. Check
+                # across groups, as they may describe different intervals.
+                pending, seen = [parent], set()
+                while pending:
+                    cursor = pending.pop()
+                    if cursor == name:
+                        raise ValueError("snapshot descriptor cycle")
+                    if cursor in seen:
+                        continue
+                    seen.add(cursor)
+                    for group in self.cfg.group_modes:
+                        ancestor = state.nodes.get((group, cursor))
+                        if ancestor is not None and ancestor.parent is not None:
+                            pending.append(ancestor.parent)
+            if (
+                state.compacted
+                and parent not in state.children
+                and not any((group, parent) in state.nodes for group in self.cfg.group_modes)
+            ):
+                state.missing_parents[parent] = None
+        state.missing_parents.pop(name, None)
+        state.nodes[ident] = node
+        if parent is not None:
+            state.children[parent].add(ident)
 
     def apply(self, rank: int, event: dict) -> None:
         if not 0 <= rank < self.cfg.workers:
@@ -257,16 +305,19 @@ class Discovery:
             node = state.nodes.get(ident)
             if node is None:
                 node = Node(parent, chunk)
-                state.nodes[ident] = node
-                if parent is not None:
-                    state.children[parent].add(ident)
+                self.attach_descriptor(rank, ident, node)
             elif node.parent != parent or node.tokens != chunk:
                 # Cache groups can describe the same endpoint with different intervals.
                 # Within one group an ambiguous description cannot be trusted.
                 raise ValueError("conflicting block descriptor; recapture runtime event schema")
             node.media.add(medium)
             self._propagate(rank, [ident])
-            if self.require_layout and state.compacted and name not in state.content:
+            if (
+                self.require_layout
+                and not self.cfg.ssd_enabled
+                and state.compacted
+                and name not in state.content
+            ):
                 state.unresolved_after_compaction.add(name)
             parent = name
             if len(state.nodes) > self.cfg.max_nodes_per_rank:
@@ -298,6 +349,7 @@ class Discovery:
                 children.remove(ident)
                 if not children:
                     del state.children[node.parent]
+                    state.missing_parents.pop(node.parent, None)
         state.unresolved_after_compaction.intersection_update(needed)
         state.removals_since_compaction = 0
         if obsolete:
@@ -312,7 +364,6 @@ class Discovery:
             ident = pending.popleft()
             if ident in visited:
                 continue
-            visited.add(ident)
             group, name = ident
             node = state.nodes[ident]
             content_added = False
@@ -328,6 +379,7 @@ class Discovery:
                 state.content[name] = (digest, depth + len(node.tokens))
                 state.unresolved_after_compaction.discard(name)
                 content_added = True
+            visited.add(ident)
             digest, depth = state.content[name]
             external = DRAM if "CPU" in node.media else SSD if "SSD" in node.media else NONE
             tier = HBM if "GPU" in node.media else external
@@ -398,11 +450,13 @@ class Discovery:
                     if published_cut:
                         self._publish(rank, key)
             if changed or content_added:
-                pending.extend(state.children.get(name, ()))
                 # Another cache group can already hold the same endpoint.
-                pending.extend(
+                # Resolve these before descendants: a checkpoint can supply
+                # the digest while its full group's tier is still pending.
+                pending.extendleft(
                     (g, name) for g in self.cfg.group_modes if (g, name) in state.nodes and (g, name) != ident
                 )
+                pending.extend(state.children.get(name, ()))
 
     def _publish(self, rank: int, key: int) -> None:
         state = self.ranks[rank]
@@ -604,6 +658,9 @@ class Discovery:
                     "fresh": self.fresh(r),
                     "nodes": len(s.nodes),
                     "prefixes": len(s.published),
+                    "quarantined_nodes": s.quarantined_nodes,
+                    "pending_ancestor_lookups": len(s.missing_parents),
+                    "tier_lease_valid": now < s.tier_valid_until if self.cfg.ssd_enabled else None,
                     "unknown_groups": sorted(s.unknown_groups),
                     "last_sync_age_s": max(0, now - s.last_sync) if s.last_sync else None,
                     "metadata_lease_age_s": max(0, now - max(s.reset_at, s.last_sync)),

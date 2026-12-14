@@ -18,6 +18,7 @@ from .index import token_bytes
 SCHEMA = "kvcompass-engine-state-v1"
 LAYOUT_SCHEMA = "engine-layout-v2"
 MAX_MESSAGE = 16 * 1024 * 1024
+ANCESTOR_BATCH = 64
 
 
 def validate_replacement(replacement):
@@ -574,10 +575,29 @@ class EngineRegistry:
                         size += len(packed)
                         if len(rows) == 128:
                             break
+                caught_up = not rows or rows[-1][0] == self.revision
+                if caught_up and "ancestor_hashes" in body:
+                    names = body["ancestor_hashes"]
+                    if (
+                        not self.contract.get("ssd_enabled")
+                        or not isinstance(names, list)
+                        or not 0 < len(names) <= ANCESTOR_BATCH
+                        or not all(isinstance(name, str) for name in names)
+                    ):
+                        return {**result, "error": "invalid_ancestor_query"}
+                    # Same lock, epoch and revision as the update watermark.
+                    # Only recover evicted descriptors. Residency must always
+                    # come through ordinary admissions and tier observations.
+                    result["ancestors"] = [
+                        node
+                        for name in names
+                        for group in self.contract["groups"]
+                        if (node := self.nodes.get((group["group_idx"], name))) and not node["media"]
+                    ]
                 return {
                     **result,
                     "updates": rows,
-                    "caught_up": not rows or rows[-1][0] == self.revision,
+                    "caught_up": caught_up,
                     "progress": self.progress,
                 }
             return {**result, "error": "unsupported_operation"}

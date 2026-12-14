@@ -305,6 +305,133 @@ def record_store(dispatch):
     return (dispatch.get("decision") or {}).get("store") or {}
 
 
+# Historical journals grouped all snapshot exceptions under snapshot_error. Only
+# classify exact subscriber messages. Log payloads, paths and request IDs stay local.
+_STATE_MESSAGES = {
+    "snapshot lacks a resident prefix's ancestor descriptors": "snapshot_missing_ancestor",
+    "unusable engine state: snapshot_expired_or_invalid": "snapshot_expired",
+    "cache state invalidated; restore a new snapshot": "snapshot_invalidation",
+    "snapshot descriptor cycle": "snapshot_cycle",
+    "inconsistent snapshot ancestor evidence": "snapshot_error",
+    "invalid snapshot descriptor": "snapshot_error",
+    "snapshot contains unsupported state": "snapshot_error",
+    "snapshot descriptors duplicate or exceed API capacity": "snapshot_error",
+    "snapshot pagination changed revision": "snapshot_error",
+    "empty nonterminal snapshot page": "snapshot_error",
+    "incomplete snapshot": "snapshot_error",
+    "unusable engine state: revision_gap": "revision_gap",
+    "engine revision is not contiguous": "revision_gap",
+    "unusable engine state: epoch_changed": "epoch_changed",
+    "engine epoch changed": "epoch_changed",
+    "paused (tier_evidence_stale)": "tier_evidence_stale",
+    "paused (timeout)": "timeout",
+}
+_STATE_KINDS = set(_STATE_MESSAGES.values()) | {
+    "contract_mismatch",
+    "connector_invalid_blocks",
+    "capacity",
+    "transport",
+    "unknown",
+    "KeyError",
+    "TypeError",
+    "ValueError",
+    "RuntimeError",
+}
+_READINESS_CHECKS = (
+    "client_verified",
+    "observer_healthy",
+    "index_healthy",
+    "metrics_fresh",
+    "engine_views_verified",
+    "manual_enabled",
+    "engine_progress_verified",
+)
+
+
+def state_lines(run, status, rows, workers):
+    """Diagnostics only. A subsequent recovery cannot turn a failed gate into a pass."""
+    causes = Counter()
+    for row in rows:
+        if row.get("type") != "dispatch" or row.get("fallback_reason") != "stale_events":
+            continue
+        reasons = (row.get("load_snapshot") or {}).get("stale_by_rank")
+        if not isinstance(reasons, list) or len(reasons) != workers:
+            continue
+        for rank, reason in enumerate(reasons):
+            if reason in (
+                "suspended",
+                "invalidated",
+                "catch_up",
+                "bootstrap",
+                "unknown_groups",
+                "layout",
+                "tier_lease",
+                "event_ttl",
+            ):
+                causes[rank, reason] += 1
+    if causes:
+        detail = " ".join(f"DP{r} {cause}={n}" for (r, cause), n in sorted(causes.items()))
+        yield f"派发时 stale_events（含预热，同请求可涉及多个 DP）　{detail}"
+    counters = status.get("discovery", {}).get("counters", {})
+    recovered, absent = (counters.get("ancestor_descriptors_" + k, 0) for k in ("recovered", "absent"))
+    if is_count(recovered) and is_count(absent) and (recovered or absent):
+        yield f"祖先补查　找回描述符 {recovered}，引擎缺失哈希 {absent}"
+    seen, dispatched, resets = set(), False, Counter()
+    prefixes = nodes = 0
+    for row in rows:
+        dispatched |= row.get("type") == "dispatch"
+        if row.get("type") != "discovery_invalidation" or row.get("reason") != "engine_state_bootstrap":
+            continue
+        rank = row.get("rank")
+        if not is_count(rank) or rank >= workers:
+            continue
+        # A bootstrap can clear a live rank before the subsequent error clears
+        # an already empty rank. Count it separately, excluding startup per DP.
+        p, n = row.get("forgotten_prefixes", 0), row.get("forgotten_nodes", 0)
+        if dispatched or rank in seen or row.get("last_sync_age_s") is not None or p or n:
+            resets[rank] += 1
+            prefixes += p
+            nodes += n
+        seen.add(rank)
+    if resets:
+        detail = " ".join(f"DP{r}={n}" for r, n in sorted(resets.items()))
+        yield f"非初始 bootstrap {sum(resets.values())}，另清前缀/节点 {prefixes}/{nodes}，{detail}"
+
+    warnings = Counter()
+    with (run / "vllm.log").open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if "KVCompass state rank " not in line:
+                continue
+            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            match = re.search(r"\bKVCompass state rank ([0-9]{1,6}): (.*)$", line)
+            if match and (rank := int(match[1])) < workers:
+                warnings[rank, _STATE_MESSAGES.get(match[2].strip(), "其他")] += 1
+    if warnings:
+        detail = " ".join(f"DP{r} {kind}={n}" for (r, kind), n in sorted(warnings.items()))
+        yield f"状态日志行数（独立于异常计数）　{detail}"
+
+    def count(value):
+        return value if is_count(value) else "-"
+
+    states = []
+    for item in status.get("discovery", {}).get("ranks", []):
+        rank = item.get("rank")
+        if not is_count(rank) or rank >= workers:
+            continue
+        kind = item.get("state_error_kind")
+        detail = str(item.get("state_error") or "").removeprefix("ValueError: ")
+        error = kind if kind in _STATE_KINDS else "其他" if kind or detail else "无"
+        if not kind or kind == "snapshot_error":
+            error = _STATE_MESSAGES.get(detail, error)
+        fresh = int(item["fresh"]) if type(item.get("fresh")) is bool else "-"
+        states.append(
+            f"DP{rank} {fresh}/{count(item.get('recovery_generation'))}/"
+            f"{count(item.get('quarantined_nodes'))}/{error}"
+        )
+    if states:
+        yield "末次状态　新鲜/恢复代际/隔离节点/当前错误（- 未记录）　" + "　".join(states)
+
+
 def dispatch_lines(business, finished, workers, report):
     """Use verified business completions, not the scorer's candidate or predicted hit."""
     requests, computed, last = [0] * workers, [0] * workers, {}
@@ -335,11 +462,17 @@ def dispatch_lines(business, finished, workers, report):
     state = report["engine_state"]
     invalid = report["epoch_invalidations"]
     if state["errors_by_rank"]:
-        kinds = " ".join(f"DP{r} {labels(errors['kinds'])}" for r, errors in state["errors_by_rank"].items())
+        kinds = []
+        for r, errors in state["errors_by_rank"].items():
+            safe = Counter()
+            for kind, n in errors["kinds"].items():
+                safe[kind if kind in _STATE_KINDS else "其他"] += n
+            rank = r if r in {str(i) for i in range(workers)} else "?"
+            kinds.append(f"DP{rank} {labels(safe)}")
         forgotten = sum(v["forgotten_prefixes"] for v in state["errors_by_rank"].values())
         yield (
             f"全程状态异常　清目录/暂停 {invalid.get('engine_state_error', 0)}/"
-            f"{invalid.get('engine_state_suspended', 0)}，遗忘前缀 {forgotten}，{kinds}"
+            f"{invalid.get('engine_state_suspended', 0)}，遗忘前缀 {forgotten}，{' '.join(kinds)}"
         )
     # Temporal association only. The latest preceding invalidation may be on another DP.
     prior = state["stale_events_ms_since_last_error_any_rank"]
@@ -533,14 +666,23 @@ def routing(run, window, expected, tokens, concurrency, workers, lines, issues, 
         ):
             raise ValueError("unverified final benchmark epoch")
         status = live
-    if (
-        status.get("closed")
-        or status["mode"] != "active"
-        or status["effective_active"] is not True
-        or status["readiness"]["ready"] is not True
-        or status["shared_store_verified"] is not True
-    ):
-        issues.append("服务未保持 active 或共享池验证失败")
+    if status.get("closed"):
+        issues.append("服务已关闭")
+    if status["mode"] != "active":
+        issues.append("服务模式非 active")
+    if status["effective_active"] is not True:
+        issues.append("服务未保持 active（effective_active 未通过）")
+    readiness = status["readiness"]
+    if readiness["ready"] is not True:
+        failed = [
+            key
+            for key in _READINESS_CHECKS
+            if key in readiness.get("disabled_reasons", []) or readiness.get("checks", {}).get(key) is False
+        ]
+        issues.append("服务未就绪（" + ("、".join(failed) or "未记录已知原因") + "）")
+    if status["shared_store_verified"] is not True:
+        issues.append("共享池验证失败（shared_store_verified 未通过）")
+    lines.extend(state_lines(run, status, rows, workers))
     # No service probes or pinned traffic in this protocol. Audit the entire epoch again.
     report = assess(rows, status, tokens, expected, aisbench=window)
     # The engine keeps refreshing its directory and status.json while we read.

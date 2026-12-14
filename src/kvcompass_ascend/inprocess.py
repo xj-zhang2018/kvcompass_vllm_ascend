@@ -456,6 +456,11 @@ class InProcessRuntime:
             "engine_error": False,
             "load_snapshot": {
                 **self.phases.snapshot(),
+                **(
+                    {"stale_by_rank": [self.discovery.freshness_issue(r) for r in range(self.cfg.workers)]}
+                    if gate == "stale_events"
+                    else {}
+                ),
                 "native_inflight": list(self.policy.native_inflight),
                 "metrics_running": list(self.policy.running),
                 "metrics_waiting": list(self.policy.waiting),
@@ -850,7 +855,13 @@ def directory_memory(discovery):
                 descriptors_estimated_bytes=int(sys.getsizeof(state.nodes) + len(state.nodes) * per_node),
                 mappings_shallow_bytes=sum(
                     sys.getsizeof(v)
-                    for v in (state.children, state.content, state.published, state.key_depths)
+                    for v in (
+                        state.children,
+                        state.content,
+                        state.published,
+                        state.key_depths,
+                        state.missing_parents,
+                    )
                 ),
             )
         )

@@ -147,6 +147,80 @@ def test_pasteable_summary_reconciles_business_and_server_windows(trial, tmp_pat
     assert "private" not in text and before == {p: p.read_bytes() for p in tmp_path.iterdir()}
 
 
+def test_summary_separates_live_gates_and_old_snapshot_failure(trial, tmp_path):
+    info = trial.load(tmp_path, "status.json")
+    info.update(
+        effective_active=False,
+        readiness=dict(ready=False, disabled_reasons=["engine_views_verified", "private"]),
+        discovery=dict(
+            ranks=[
+                dict(
+                    rank=0,
+                    state_error_kind="snapshot_error",
+                    state_error="ValueError: snapshot lacks a resident prefix's ancestor descriptors",
+                    recovery_generation=3,
+                    fresh=False,
+                )
+            ]
+        ),
+    )
+    (tmp_path / "status.json").write_text(json.dumps(info))
+    journal = tmp_path / "journal.jsonl"
+    rows = [json.loads(row) for row in journal.read_text().splitlines()]
+    event = dict(type="discovery_invalidation", pid=12, rank=0, reason="engine_state_bootstrap")
+    rows.insert(1, event)
+    rows.append(dict(event, forgotten_prefixes=83, forgotten_nodes=1160, last_sync_age_s=0.25))
+    rows.append(dict(event, reason="engine_state_error", error_kind="snapshot_error", forgotten_prefixes=0))
+    journal.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (tmp_path / "vllm.log").write_text(
+        "WARNING KVCompass state rank 0: snapshot lacks a resident prefix's ancestor descriptors\n"
+    )
+    ok, text = trial.summarize(tmp_path, 2, 5)
+    assert not ok and "未保持 active" in text and "未就绪（engine_views_verified）" in text
+    assert "共享池验证失败" not in text and "private" not in text
+    assert "非初始 bootstrap 1，另清前缀/节点 83/1160，DP0=1" in text
+    assert "清目录/暂停 1/0，遗忘前缀 0，DP0 snapshot_error=1" in text
+    assert "DP0 0/3/-/snapshot_missing_ancestor" in text and "DP0 snapshot_missing_ancestor=1" in text
+
+    info.update(effective_active=True, readiness=dict(ready=True), shared_store_verified=False)
+    info["discovery"]["ranks"][0].update(
+        fresh=True, state_error=None, state_error_kind=None, quarantined_nodes=7
+    )
+    (tmp_path / "status.json").write_text(json.dumps(info))
+    ok, text = trial.summarize(tmp_path, 2, 5)
+    assert not ok and "共享池验证失败" in text and "未保持 active" not in text and "未就绪" not in text
+    assert "DP0 1/3/7/无" in text
+
+
+def test_warning_classification_is_exact_bounded_and_independent_of_journal(trial, tmp_path):
+    (tmp_path / "vllm.log").write_text(
+        "KVCompass state rank 0: unusable engine state: snapshot_expired_or_invalid\n"
+        "KVCompass state rank 0: cache state invalidated; restore a new snapshot\n"
+        "KVCompass state rank 0: snapshot descriptor cycle\x1b[0m\n"
+        "KVCompass state rank 0: incomplete snapshot\n"
+        "KVCompass state rank 1: incomplete snapshot\n"
+        "KVCompass state rank 0: incomplete snapshot private\n"
+        "KVCompass state rank 0: private\n"
+        "KVCompass state rank 2: private\n"
+        "unrelated private snapshot descriptor cycle\n"
+    )
+    status = dict(discovery=dict(ranks=[dict(rank=0, state_error_kind="private", state_error="private")]))
+    rows = [dict(type="discovery_invalidation", rank=r, reason="engine_state_bootstrap") for r in (0, 1)]
+    status["discovery"]["counters"] = dict(ancestor_descriptors_absent=2, ancestor_descriptors_recovered=3)
+    for causes in (["catch_up", "event_ttl"], ["catch_up", None], ["private", "tier_lease"]):
+        rows.append(
+            dict(type="dispatch", fallback_reason="stale_events", load_snapshot={"stale_by_rank": causes})
+        )
+    text = "\n".join(trial.state_lines(tmp_path, status, rows, 2))
+    assert "DP0 catch_up=2 DP1 event_ttl=1 DP1 tier_lease=1" in text
+    assert "找回描述符 3，引擎缺失哈希 2" in text
+    assert "非初始" not in text and "private" not in text and "DP2" not in text
+    for kind in ("snapshot_expired", "snapshot_invalidation", "snapshot_cycle", "snapshot_error"):
+        assert f"DP0 {kind}=1" in text
+    assert "DP1 snapshot_error=1" in text and "DP0 其他=2" in text
+    assert "DP0 -/-/-/其他" in text
+
+
 def test_business_tail_uses_latest_actual_finish_and_distinguishes_suspension(trial):
     rows = [dict(type="start", pid=12)]
     business, finished = [], {}

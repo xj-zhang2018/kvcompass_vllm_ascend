@@ -136,6 +136,8 @@ def test_guard_falls_back_to_native_choice_without_residual_override(cfg, tmp_pa
     assert client.get_core_engine_for_request(req) == client.core_engines[0]
     row = dispatch_rows(state)[0]
     assert row["fallback_reason"] == gate and row["override_rank"] is None
+    if gate == "stale_events":
+        assert row["load_snapshot"]["stale_by_rank"] == ["event_ttl", None]
     assert row["routing_mode"] == "native" and req.data_parallel_rank is None
     assert sum(client.engine_inflight.values()) == 1
 

@@ -4,12 +4,14 @@ import asyncio
 import logging
 import math
 import time
+from itertools import islice
 
 import msgpack
 import zmq
 import zmq.asyncio
 
 from .engine_state import (
+    ANCESTOR_BATCH,
     MAX_MESSAGE,
     SCHEMA,
     LayoutContractMismatch,
@@ -39,6 +41,10 @@ def failure_kind(exc):
         ("revision is not contiguous", "revision_gap"),
         ("epoch_changed", "epoch_changed"),
         ("engine epoch changed", "epoch_changed"),
+        ("snapshot lacks a resident prefix's ancestor descriptors", "snapshot_missing_ancestor"),
+        ("snapshot_expired_or_invalid", "snapshot_expired"),
+        ("cache state invalidated; restore a new snapshot", "snapshot_invalidation"),
+        ("snapshot descriptor cycle", "snapshot_cycle"),
         ("snapshot", "snapshot_error"),
         ("capacity exceeded", "capacity"),
         ("token budget exceeded", "capacity"),
@@ -124,16 +130,22 @@ def add_descriptor(discovery, rank, record):
     key = (group, name)
     if key in state.nodes or len(state.nodes) >= discovery.cfg.max_nodes_per_rank:
         raise ValueError("snapshot descriptors duplicate or exceed API capacity")
-    state.nodes[key] = Node(parent, tuple(tokens), set(media))
-    if parent is not None:
-        state.children[parent].add(key)
+    discovery.attach_descriptor(rank, key, Node(parent, tuple(tokens), set(media)))
     discovery._propagate(rank, [key])
 
 
 def commit_snapshot(discovery, staging, rank):
     target = staging.ranks[rank]
-    if any(node.media and name not in target.content for (_, name), node in target.nodes.items()):
-        raise ValueError("snapshot lacks a resident prefix's ancestor descriptors")
+    # A sparse Store checkpoint can outlive the engine's copy of a
+    # nonresident parent. Keep its removal/re-admission history, but it
+    # cannot enter evidence or the index before _propagate gets real tokens.
+    for (_, name), node in target.nodes.items():
+        if name in target.content:
+            continue
+        if not discovery.cfg.ssd_enabled and node.media:
+            raise ValueError("snapshot lacks a resident prefix's ancestor descriptors")
+        if node.parent is None or node.parent in target.content or node.effective_tier or node.external_tier:
+            raise ValueError("inconsistent snapshot ancestor evidence")
     previous = discovery.ranks[rank]
     previous.recovering = True
     for key in previous.published:
@@ -218,6 +230,8 @@ class EngineStateSubscriber:
             self.revision = sequence
         if response["caught_up"] and self.revision != response["revision"]:
             raise ValueError("engine watermark not reached")
+        if not response["caught_up"] and not response["updates"]:
+            raise ValueError("empty nonterminal engine update page")
 
     async def restore(self):
         state = self.discovery.ranks[self.rank]
@@ -283,9 +297,55 @@ class EngineStateSubscriber:
             if (node := state.nodes.get((group, name))) is not None
         )
 
+    def recover_ancestors(self, requested, records):
+        state = self.discovery.ranks[self.rank]
+        expected = set(requested).intersection(state.missing_parents)
+        if not isinstance(records, list) or len(records) > len(requested) * len(self.cfg.group_modes):
+            raise ValueError("invalid ancestor reply")
+        seen = set()
+        for record in records:
+            name = hash_id(record["hash"])
+            key = (record["group"], name)
+            if (
+                name not in requested
+                or record["media"] != []
+                or type(key[0]) is not int
+                or key[0] not in self.cfg.group_modes
+                or key in seen
+            ):
+                raise ValueError("invalid ancestor reply")
+            seen.add(key)
+            # A parent can be re-admitted or its entire subtree evicted
+            # by intervening deltas. Their newer state takes precedence.
+            if name not in expected:
+                continue
+            if len(state.nodes) >= self.cfg.max_nodes_per_rank and state.removals_since_compaction:
+                self.discovery._compact(self.rank)
+            if name not in state.children:
+                continue
+            add_descriptor(self.discovery, self.rank, record)
+            self.discovery.counters["ancestor_descriptors_recovered"] += 1
+        for name in expected:
+            state.missing_parents.pop(name, None)
+            if name in state.children and not any((g, name) in seen for g in self.cfg.group_modes):
+                self.discovery.counters["ancestor_descriptors_absent"] += 1
+
     async def poll(self):
+        # Do one bounded repair immediately when a delta introduces a
+        # missing root. A healthy, caught-up view stays usable between calls.
+        pending = await self._poll_page()
+        if pending and self.discovery.fresh(self.rank):
+            return await self._poll_page()
+        return pending
+
+    async def _poll_page(self):
+        state = self.discovery.ranks[self.rank]
+        requested = list(islice(state.missing_parents, ANCESTOR_BATCH))
+        query = dict(op="poll", epoch=self.epoch, after=self.revision)
+        if requested:
+            query["ancestor_hashes"] = requested
         try:
-            response = await self.client.call(dict(op="poll", epoch=self.epoch, after=self.revision))
+            response = await self.client.call(query)
             if response["engine_epoch"] != self.epoch:
                 raise ValueError("engine epoch changed")
             deadline = response.get("tier_valid_until")
@@ -309,10 +369,12 @@ class EngineStateSubscriber:
                 LOG.warning("KVCompass state rank %s: paused (%s)", self.rank, kind)
             state.error, state.error_kind = type(exc).__name__ + ": " + str(exc), kind
             return
-        if response["updates"]:
+        if response["updates"] or requested:
             self.discovery.ranks[self.rank].recovering = True
         self.apply_updates(self.discovery, response)
         if response["caught_up"]:
+            if requested:
+                self.recover_ancestors(requested, response["ancestors"])
             if self.needs_ancestor_snapshot():
                 await self.restore()
             else:
@@ -322,6 +384,7 @@ class EngineStateSubscriber:
                     state.error = state.error_kind = None
                 self.discovery.heartbeat(self.rank)
                 self.progress(response)
+        return not response["caught_up"] or bool(self.discovery.ranks[self.rank].missing_parents)
 
     async def run(self):
         try:
@@ -329,9 +392,12 @@ class EngineStateSubscriber:
                 try:
                     if self.revision < 0 or not self.discovery.ranks[self.rank].layout_verified:
                         await self.restore()
+                        pending = False
                     else:
-                        await self.poll()
-                    await asyncio.sleep(self.cfg.engine_state_period_s)
+                        pending = await self.poll()
+                    # Drain contiguous pages without an extra poll period per
+                    # page. Paused clients still use the regular retry cadence.
+                    await asyncio.sleep(0 if pending else self.cfg.engine_state_period_s)
                 except LayoutContractMismatch as exc:
                     # restore() has already invalidated this rank. Keep its reason visible and retry
                     # hello at a low rate so an EngineCore restart with a matching layout can recover.
