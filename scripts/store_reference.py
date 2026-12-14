@@ -84,12 +84,127 @@ def rope_settings(overrides):
     return overrides
 
 
-def read_profile(path):
+def business_profile():
+    """The tested single-host launch. Only bootstrap may start without a prior log."""
+    return dict(
+        device_ids=list(range(8)),
+        model="/softwarePlatform/models_directory/Qwen3.8-9B-Distill",
+        served_model="qwen3.8",
+        workers=4,
+        tensor_parallel_size=2,
+        runtime_limits=dict(max_model_len=262144, max_num_batched_tokens=4096, max_num_seqs=128),
+        gpu_memory_utilization=0.9,
+        mode="graph",
+        speculative_config=dict(method="mtp", num_speculative_tokens=3, enforce_eager=True),
+        compilation_config=dict(
+            cudagraph_mode="FULL_DECODE_ONLY",
+            cudagraph_capture_sizes=[
+                1,
+                4,
+                8,
+                12,
+                16,
+                24,
+                32,
+                48,
+                56,
+                64,
+                72,
+                84,
+                96,
+                108,
+                112,
+                128,
+                160,
+                172,
+                196,
+                200,
+                212,
+                232,
+                272,
+                288,
+                312,
+                328,
+                344,
+                360,
+                384,
+                400,
+                416,
+                432,
+                448,
+                480,
+                512,
+            ],
+        ),
+        mm_processor_cache_gb=0,
+        additional_config={"enable_cpu_binding": True},
+        hf_overrides={
+            "text_config": {
+                "rope_parameters": {
+                    "mrope_interleaved": True,
+                    "mrope_section": [11, 11, 10],
+                    "rope_type": "yarn",
+                    "rope_theta": 10000000,
+                    "partial_rotary_factor": 0.25,
+                    "factor": 4.0,
+                    "original_max_position_embeddings": 262144,
+                }
+            }
+        },
+    )
+
+
+def calibration_profile(profile, media):
+    if media not in ("local-hbm", "host-shm", "host-shm-ssd") or os.getenv("KVCOMPASS_BUSINESS_ARGS") != "1":
+        return profile
+    return business_profile()
+
+
+def local_run(path):
+    manifest = Path(path).parent / "store-media.json"
+    return manifest.exists() and json.loads(manifest.read_text()).get("mode") == "local-hbm"
+
+
+def local_blocks(log, workers):
+    """Inspect reports scheduler blocks. Native cache_config_info can use different units.
+
+    Compare the raw per-rank gauge with a no-connector bootstrap before
+    associating its observed layout with a native run. Never divide by DP.
+    """
+    from business_capacity import verify_capacity
+
+    if log.name == "deploy.log":
+        verify_capacity(log.parent, workers)
+        log = log.parent.parent / "bootstrap/vllm.log"
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        layouts = parse_layouts(stream.read(_STARTUP_BYTES), workers)
+    if any(
+        row.get("engine_state_offload") is not False or row.get("native_hbm") is not True
+        for row in layouts.values()
+    ):
+        raise ValueError("need native HBM layouts from all ranks")
+    return {row["capacity"]["num_blocks"] for row in layouts.values()}
+
+
+def read_profile(path, *, local=False):
+    path = Path(path)
+    local = local or local_run(path)
     execution = read_execution(path)
     blocks, args = set(), None
     with Path(path).open("rb") as stream:
         while stream.tell() < _STARTUP_BYTES and (line := stream.readline(1 << 20)):
+            if local and (
+                b"AscendStoreConnector" in line
+                or b"pool_worker.py:" in line
+                or b"ock.mmc.local_service." in line
+            ):
+                raise ValueError("unexpected Store activity for local HBM")
             if b"non-default args:" in line:
+                if local and _fields(
+                    _ANSI.sub("", line.decode(errors="replace")).split("non-default args:", 1)[1],
+                    {"kv_transfer_config"},
+                ):
+                    raise ValueError("unexpected transfer config in local HBM launch")
                 fields = _fields(
                     _ANSI.sub("", line.decode(errors="replace")).split("non-default args:", 1)[1], KEYS
                 )
@@ -100,6 +215,8 @@ def read_profile(path):
                 match := BLOCKS.search(_ANSI.sub("", line.decode(errors="replace")))
             ):
                 blocks.add(int(match[1]))
+    if local and args:
+        blocks = local_blocks(path, literal(args["data_parallel_size"]))
     if not args or len(blocks) != 1 or not positive(next(iter(blocks))):
         raise ValueError("need a complete single-launch AscendStore log with consistent worker block counts")
     compilation = _fields(args.pop("compilation_config", "{}"), {"cudagraph_capture_sizes"})

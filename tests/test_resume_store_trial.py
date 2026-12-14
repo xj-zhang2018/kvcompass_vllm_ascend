@@ -10,18 +10,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from kvcompass_ascend.store_media import FULL, receipt_digest
+from kvcompass_ascend.store_media import BUSINESS, FULL, LOCAL, SHM, SHM_FULL, business_fields, receipt_digest
 
 
 @pytest.fixture
 def pair(tmp_path, monkeypatch, capsys, request):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     tool = importlib.import_module("resume_store_trial")
-    monkeypatch.delenv("MMC_LOCAL_CONFIG_PATH", raising=False)
+    for kind in ("LOCAL", "META"):
+        monkeypatch.delenv(f"MMC_{kind}_CONFIG_PATH", raising=False)
+        monkeypatch.delenv(f"KVCOMPASS_TRIAL_MMC_{kind}", raising=False)
     mode, hit = getattr(request, "param", (FULL, "hit80"))
     count = tool.V3_DATASETS[hit][1]
-    off = tmp_path / f"{mode}.{hit}.offonly.first"
     work = tmp_path if mode == FULL else tmp_path / "prepared"
+    off = (work if mode in BUSINESS else tmp_path) / f"{mode}.{hit}.offonly.first"
     work.mkdir(exist_ok=True)
     old = work / f"{mode}.{hit}.active.first"
     (tmp_path / "hbm.hit80.offonly.invalid").mkdir()
@@ -41,10 +43,17 @@ def pair(tmp_path, monkeypatch, capsys, request):
         protocol="device_rdma",
     )
     fields["config_sha256"] = receipt_digest(fields)
+    if mode in BUSINESS:
+        fields = business_fields(mode)
 
     def write_trial(run, passed):
         arm = "offonly" if run == off else "adaptive"
         (run / "store-media.json").write_text(json.dumps(dict(fields, arm=arm)))
+        if mode in (SHM, SHM_FULL):
+            for phase, reads in (("before", 0), ("after", 3)):
+                (run / f"pool.{phase}.json").write_text(
+                    json.dumps(dict(get_hit_dram=reads, get_hit_ssd=0, rewarm=0, rewarm_fail=0))
+                )
         (run / "dataset.sha256").write_text(f"{digest}  {data}\n")
         commit = ("a" if run in (old, off) else "b") * 40
         (run / "commit.txt").write_text(commit)
@@ -53,7 +62,7 @@ def pair(tmp_path, monkeypatch, capsys, request):
             (run / "journal.jsonl").write_text('{"type":"dispatch"}\n')
         (run / "trial.exit").write_text("0" if passed else "1")
         verdict = "数据完整" if passed else "无效"
-        name = "offonly" if run == off else "KVCompass adaptive"
+        name = ("native" if mode == LOCAL else "offonly") if run == off else "KVCompass adaptive"
         (run / "summary.txt").write_text(f"【{name} {hit} {commit} 单轮】{verdict}\nprivate\n")
         (run / "result.rows.csv").write_text(f"m,t,100,512,{count},64,0,0,0,95,0,10,0,0,105\n")
 
@@ -69,8 +78,6 @@ def pair(tmp_path, monkeypatch, capsys, request):
         (work / "bootstrap").mkdir()
         for p in (work / "active.json", work / "bootstrap/vllm.log", off / "deploy.log"):
             p.write_bytes(b"reference")
-        sha = hashlib.sha256(b"reference").hexdigest()
-        (work / tool.RECEIPT).write_text(json.dumps(dict(derived_active_sha256=sha, reference_sha256=sha)))
 
     def summarize(run, rows, tokens, *, offonly, commit="", expected_concurrency, dataset_label):
         assert (rows, tokens, expected_concurrency, dataset_label) == (count, 512, 64, hit)
@@ -122,9 +129,10 @@ def pair(tmp_path, monkeypatch, capsys, request):
 
 
 @pytest.mark.parametrize(
-    "pair", [(m, h) for m in ("hbm", "hbm-dram", FULL) for h in ("hit30", "hit50", "hit80")], indirect=True
+    "pair", [(m, h) for m in (*BUSINESS, FULL) for h in ("hit30", "hit50", "hit80")], indirect=True
 )
-def test_review_and_resume_once_even_if_report_moves(pair):
+def test_review_and_resume_once_even_if_report_moves(pair, monkeypatch):
+    monkeypatch.setattr(pair.tool, "verify_business_calibration", lambda *a: None)
     before = {f: f.read_bytes() for d in (pair.off, pair.old) for f in d.iterdir()}
     text = pair.invoke()
     assert "snapshot_error=3" in text and "仅离线" in text and not pair.calls
@@ -136,6 +144,22 @@ def test_review_and_resume_once_even_if_report_moves(pair):
     assert len(pair.calls) == 1 and all(f.read_bytes() == data for f, data in before.items())
 
 
+@pytest.mark.parametrize("pair", [("hbm", "hit50"), ("hbm-dram", "hit80")], indirect=True)
+def test_legacy_pool_receipts_can_be_reviewed_but_never_relaunched(pair):
+    assert "旧池内 HBM 模式仅可离线复核" in pair.invoke("--run-if-needed")
+    pair.write(pair.old, True)
+    assert "原两臂均通过" in pair.invoke(rc=0)
+    assert not pair.calls
+
+
+@pytest.mark.parametrize("kind", ["META", "LOCAL"])
+def test_replay_uses_launchers_private_config(pair, monkeypatch, kind):
+    monkeypatch.setenv(f"KVCOMPASS_TRIAL_MMC_{kind}", str(pair.work / "private.conf"))
+    assert "配置路径" in pair.invoke("--run-if-needed") and not pair.calls
+    monkeypatch.setenv(f"MMC_{kind}_CONFIG_PATH", str(pair.work / "private.conf"))
+    assert "配对复核通过" in pair.invoke("--run-if-needed", rc=0)
+
+
 def test_already_valid_pair_and_ambiguous_sources_never_launch(pair):
     pair.write(pair.old, True)
     assert "原两臂均通过" in pair.invoke("--run-if-needed", rc=0)
@@ -143,6 +167,27 @@ def test_already_valid_pair_and_ambiguous_sources_never_launch(pair):
     assert "唯一" in pair.invoke("--run-if-needed")
     assert "原两臂均通过" in pair.invoke("--adaptive", pair.old, rc=0)
     assert not pair.calls
+
+
+@pytest.mark.parametrize("pair", [(LOCAL, "hit50"), (SHM, "hit80"), (SHM_FULL, "hit30")], indirect=True)
+def test_business_resume_binds_direct_calibration_before_retry(pair, monkeypatch):
+    mode = pair.off.name.split(".")[0]
+    calls = []
+
+    def verify(work, fields):
+        assert work == pair.work and fields == business_fields(mode)
+        calls.append(mode)
+        if len(calls) == 1:
+            raise ValueError("bad calibration")
+
+    monkeypatch.setattr(pair.tool, "verify_business_calibration", verify)
+    assert "标定回执" in pair.invoke("--run-if-needed")
+    assert not pair.calls
+    report = pair.invoke("--run-if-needed", rc=0)
+    assert len(calls) == 2 and len(pair.calls) == 1
+    assert ("adaptive 相对 native" if mode == LOCAL else "adaptive 相对 offonly") in report
+    assert "配对复核通过" in pair.invoke(rc=0)
+    assert len(calls) == 2 and len(pair.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -199,6 +244,7 @@ def test_recovered_end_state_cannot_mask_loss_during_retry(pair, reason):
     assert len(pair.calls) == 1
 
 
+@pytest.mark.parametrize("pair", [(mode, "hit80") for mode in (*BUSINESS, FULL)], indirect=True)
 def test_real_trial_summary_audit_clean_shutdown_and_comparison(pair, monkeypatch):
     """Replay v3-format records with the production audit, log and metrics parsers."""
     import store_reference
@@ -209,6 +255,12 @@ def test_real_trial_summary_audit_clean_shutdown_and_comparison(pair, monkeypatc
     for mod in (pair.tool, sys.modules["compare_store_pair"]):
         monkeypatch.setattr(mod, "summarize", summary.summarize)
         monkeypatch.setattr(mod, "read_profile", store_reference.read_profile)
+    monkeypatch.setattr(pair.tool, "verify_business_calibration", lambda *a: None)
+    mode = pair.off.name.split(".")[0]
+    local = mode == LOCAL
+    scope = {}
+    if mode in BUSINESS:
+        scope = dict(store_media_mode=mode, store_media_config_sha256=business_fields(mode)["config_sha256"])
 
     bench = (
         BENCH.replace("Requests │ total │ 2 │", "Requests │ total │ 228 │")
@@ -217,32 +269,57 @@ def test_real_trial_summary_audit_clean_shutdown_and_comparison(pair, monkeypatc
         .replace("│ 5 ", "│ 512 ")
     )
     window = summary.aisbench_evidence(bench)
-    rows = [dict(type="start", pid=12, store_routing="adaptive", config_sha256="calibration")]
+    rows = [dict(type="start", pid=12, store_routing="adaptive", config_sha256="calibration", **scope)]
     for i in range(229):
         d, first, f = events(i, window["business_start"] + i / 10 if i else window["warmup_start"])
         d["requested_output_tokens"] = f["generated_tokens"] = 512
+        if mode in BUSINESS:
+            d["decision"]["tier_tokens"] = [[10, 0 if local else 20, 0], [0, 0, 0]]
+            d["decision"]["store"].update(mode="adaptive", feedback_by_tier=[0, 0])
+        if local:
+            f.update(actual_cached_tokens=f["actual_local_cached_tokens"], actual_external_cached_tokens=0)
         rows.extend((d, first, f))
     before = trial_metrics(False)
     after = trial_metrics(True).replace("} 3\n", "} 229\n").replace("} 15\n", "} 117248\n")
+    gauges = ""
+    if local:
+        after = after.replace("} 40\n", "} 0\n").replace("} 240\n", "} 280\n")
+        gauges = "".join(
+            f'vllm:cache_config_info{{engine="{r}",num_gpu_blocks="1258",block_size="32",'
+            'cache_dtype="auto",enable_prefix_caching="True",mamba_cache_mode="align"} 1\n'
+            for r in (0, 1)
+        )
 
     def evidence(run):
         off = run == pair.off
         valid = run != pair.old
         log = make_log(run, blocks=1258)
+        if local:
+            clean = "\n".join(line for line in log.read_text().splitlines() if "pool_worker" not in line)
+            clean = clean.replace(
+                "KVCOMPASS_LAYOUT {", 'KVCOMPASS_LAYOUT {"native_hbm":true, "engine_state_offload":false,'
+            )
+            log.write_text(clean)
+            (run / "cache-capacity.prom").write_text(gauges)
+            if off:
+                (pair.work / "bootstrap/vllm.log").write_text(clean)
+                (pair.work / "bootstrap/cache-capacity.prom").write_text(gauges)
         if off:
             startup = log.read_text().split("KVCOMPASS_LAYOUT")[0]
             log = run / "deploy.log"
             log.write_text(startup)
-        with log.open("a") as stream:
-            stream.write(
-                "\nock.mmc.local_service.hbm.size is 0, ock.mmc.local_service.dram.size is 17179869184\n"
-            )
+        if not local:
+            with log.open("a") as stream:
+                stream.write(
+                    "\nock.mmc.local_service.hbm.size is 0, ock.mmc.local_service.dram.size is 17179869184\n"
+                )
         profile = store_reference.read_profile(log)
         (run / "execution-reference.json").write_text(json.dumps(profile))
         (run / "aisbench.stdout.log").write_text(bench)
         (run / "result.rows.csv").write_text("m,t,100,512,228,64,0,0,0,10,15,2,3,0.3,39.3\n")
         for label, body in (("before", before), ("after", after)):
-            (run / f"metrics.{label}.prom").write_text(body + before.replace('engine="0"', 'engine="1"'))
+            metrics = body + before.replace('engine="0"', 'engine="1"') + gauges
+            (run / f"metrics.{label}.prom").write_text(metrics)
         if not off:
             with redirect_stdout(None):
                 store_reference.verify_run(run, profile)
@@ -252,12 +329,15 @@ def test_real_trial_summary_audit_clean_shutdown_and_comparison(pair, monkeypatc
                 mode="active",
                 readiness=dict(ready=valid),
                 effective_active=valid,
-                shared_store_verified=True,
+                shared_store_verified=not local,
+                engine_state_offload=not local,
+                ssd_enabled=not local,
                 store_routing="adaptive",
                 store_load=dict(feedback_by_tier=[0, 0]),
                 closed=False,
                 started_at=1,
                 updated_at=2,
+                **scope,
             )
             (run / "status.json").write_text(json.dumps(live))
             (run / "benchmark-status.json").write_text(json.dumps(live))
@@ -296,3 +376,13 @@ def test_real_trial_summary_audit_clean_shutdown_and_comparison(pair, monkeypatc
     brief = pair.invoke("--brief", "--run-if-needed", rc=0)
     assert "异常/派发后重建/stale_events 0/0/0" in brief and "非同期对照" in brief
     assert "未保持 active" in brief and "配对复核通过" in brief and len(pair.calls) == 1
+    if local:
+        assert "adaptive 相对 native" in brief
+        with (pair.off / "deploy.log").open("a") as stream:
+            stream.write("\nUnexpected AscendStoreConnector\n")
+        assert "配对未通过" in pair.invoke()
+    if mode in (SHM, SHM_FULL):
+        assert ("实际外池命中对应共享 DRAM" if mode == SHM else "SSD 回载调价反馈为零") in text
+        with (pair.off / "deploy.log").open("a") as stream:
+            stream.write("\nock.mmc.local_service.hbm.size is 1073741824\n")
+        assert "配对未通过" in pair.invoke()

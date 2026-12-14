@@ -215,7 +215,9 @@ def register():
                     os.environ.get("KVCOMPASS_INPROCESS_STATUS", f"logs/inprocess_{mode}.status.json"),
                     audit,
                     mode=mode,
-                    store_routing=configured_store_mode() if cfg.ssd_enabled else "baseline",
+                    store_routing=configured_store_mode()
+                    if cfg.ssd_enabled or (cfg.engine_contract or {}).get("native_hbm")
+                    else "baseline",
                     budget_ms=float(os.environ.get("KVCOMPASS_SELECTION_BUDGET_MS", "10")),
                     max_prompt_tokens=int(os.environ.get("KVCOMPASS_MAX_PROMPT_TOKENS", "262144")),
                     max_query_cuts=int(os.environ.get("KVCOMPASS_MAX_QUERY_CUTS", "512")),

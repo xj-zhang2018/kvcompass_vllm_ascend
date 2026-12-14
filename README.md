@@ -1,8 +1,8 @@
 # KVCompass on vLLM Ascend：单机多实例
 
-分支 `kvcompass_zxj` 面向 vLLM / vLLM-Ascend 0.30、AscendStoreConnector 和 MemCache 分层池，对外推理 API 使用 **8811**。首次可在独占测试池中采集 HBM、DRAM、SSD 实测数据，生成绑定本机布局和回载代价的配置，再启动主动选路。[首次部署与三级回载校准](docs/36_vllm_030_store_tiers.md)
+分支 `kvcompass_zxj` 使用 vLLM-Ascend 0.30，推理端口 **8811**。单机三种业务模式按 `docs/38_business_matrix.md` 执行。HBM 只指 vLLM 本地缓存。两级和三级均使用 host_shm，MemCache 保持 HBM 0、DRAM 16 GiB，仅切换 SSD。首次快验在已安装的环境执行 `bash scripts/run_business_matrix.sh --reuse-idle-meta`，默认每种模式跑一对 hit80 后停止。
 
-[仅 HBM、HBM + DRAM、三级池的选路与同池配对测试](docs/37_store_media_modes.md)覆盖 v3 生产启动、分档补测、物理内存核对和文本回传。
+文档 36、37 保留旧三级部署和历史复核记录。新测试不再使用池内 HBM 配置。
 
 ## 早期版本与实验记录
 

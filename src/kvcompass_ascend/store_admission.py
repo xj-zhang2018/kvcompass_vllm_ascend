@@ -4,6 +4,7 @@ import math
 import time
 
 from .inflight_prefix import _geometry, progress_depth
+from .store_confidence import routing_verified
 
 
 def instantaneous_decode_ms(counts, contexts, per_sequence):
@@ -222,7 +223,7 @@ def producer_hint(policy, decision, view, signature, prompt_tokens, *, deadline_
         return
     n, winner = view["rank"], decision.rank
     cfg, index = policy.cfg, policy.inflight_prefixes
-    if not store["confidence"]["pool_verified"]:
+    if not routing_verified(store["confidence"]):
         return
     fresh = store["progress_ranks"]
     now = time.monotonic()

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.layout import parse_layouts
+from kvcompass_ascend.store_media import SHM, SHM_FULL, business_fields
 
 
 def retarget_base(cfg, *, workers, served_model, namespace):
@@ -65,10 +66,30 @@ def generate_config(cfg, text, *, store_measurement=False, store_costs=None):
                 for row in layouts.values()
             ):
                 raise ValueError("measurements, calibrated config and bootstrap layouts must match")
+            media = next(
+                (m for m in (SHM, SHM_FULL) if cfg.namespace.startswith(f"{cfg.served_model}:{m}:")),
+                None,
+            )
+            if media:
+                with_ssd = media == SHM_FULL
+                if (
+                    store_costs.get("store_media_mode") != media
+                    or store_costs.get("ssd_calibrated") is not with_ssd
+                    or ("ssd_gamma_ms_per_token" in store_costs) != with_ssd
+                    or set(store_costs.get("fit_quality", {})) != ({"dram", "ssd"} if with_ssd else {"dram"})
+                    or store_costs.get("store_media_config_sha256") != business_fields(media)["config_sha256"]
+                ):
+                    raise ValueError(f"{media} requires a dedicated matched reload calibration")
+            elif "store_media_mode" in store_costs:
+                raise ValueError("cannot bind host_shm costs to a legacy calibration")
             cfg.engine_contract = None
             cfg.ssd_enabled = cfg.cpu_enabled = True
             cfg.gamma_ms_per_token = store_costs["gamma_ms_per_token"]
-            cfg.ssd_gamma_ms_per_token = store_costs["ssd_gamma_ms_per_token"]
+            # 0.30 requires a positive wire value for the tier-aware MTP observer.
+            # Two-tier host_shm excludes SSD, with no SSD price fitted or consumed.
+            cfg.ssd_gamma_ms_per_token = (
+                cfg.gamma_ms_per_token if media == SHM else store_costs["ssd_gamma_ms_per_token"]
+            )
     groups = layouts[0]["groups"]
     if any(layout["groups"] != groups for layout in layouts.values()):
         raise ValueError("DP replicas expose different cache layouts")

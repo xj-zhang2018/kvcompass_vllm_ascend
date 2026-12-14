@@ -8,7 +8,7 @@ from pathlib import Path
 
 from store_media_check import check_v3_dram
 from store_reference import read_profile
-from summarize_store_trial import V3_DATASETS, media_receipt, summarize
+from summarize_store_trial import V3_DATASETS, control_name, media_receipt, summarize
 
 
 def dataset_digest(run):
@@ -80,10 +80,11 @@ def compare(adaptive, offonly, dataset, *, require_throughput=False):
     lines = [f"【{dataset} 单轮，{verdict}】", *issues]
     if left and right:
         lines.append(f"存储模式 {left['mode']}，两臂物理配置摘要一致")
-    for name, values in (("offonly", base), ("adaptive", new)):
+    control = control_name(right)
+    for name, values in ((control, base), ("adaptive", new)):
         lines.append(f"{name}　TTFT {values[0]} ms，TPOT {values[1]} ms，吞吐 {values[2]} tok/s")
     lines.append(
-        f"adaptive 相对 offonly　TTFT {change[0]:+.2f}%，TPOT {change[1]:+.2f}%，吞吐 {change[2]:+.2f}%"
+        f"adaptive 相对 {control}　TTFT {change[0]:+.2f}%，TPOT {change[1]:+.2f}%，吞吐 {change[2]:+.2f}%"
     )
     if not issues:
         lines.append(

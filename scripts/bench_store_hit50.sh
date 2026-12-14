@@ -98,15 +98,32 @@ mkdir "$RUN/bench.started"
 echo "$OUT" > "$RUN/client-output.txt"
 sha256sum "$DS" > "$RUN/dataset.sha256"
 before=$(wc -l < "$OUT/client/aisbench_result.csv")
+pool_snapshot() {
+    if [[ -n "${KVCOMPASS_TRIAL_MMC_LOCAL:-}" ]]; then
+        python - "$RUN/pool.$1.json" <<'PYPOOL'
+import json
+import sys
+sys.path.insert(0, "scripts")
+from store_calibration_pool import StorePool
+with StorePool() as pool, open(sys.argv[1], "x") as output:
+    json.dump(pool.counters(), output)
+PYPOOL
+    fi
+}
 sleep 30
+pool_snapshot before
 curl --noproxy '*' -fsS "$URL/metrics" > "$RUN/metrics.before.prom"
 rc=0
 (
     cd "$OUT/client" || exit 1
-    timeout 4500 python aisbench_test.py --test_type stream --dataset "$DS" \
+    # The business matrix owns this process group and signals it on cancellation.
+    limit=(timeout)
+    if [[ ${KVCOMPASS_BUSINESS_ARGS:-} == 1 ]]; then limit+=(--foreground); fi
+    "${limit[@]}" 4500 python aisbench_test.py --test_type stream --dataset "$DS" \
         --concurrency 64 --output_len 512 --dp 4 --npu_num 8
 ) > "$RUN/aisbench.stdout.log" 2>&1 || rc=$?
 curl --noproxy '*' -fsS "$URL/metrics" > "$RUN/metrics.after.prom" || rc=1
+pool_snapshot after || rc=1
 tail -n "+$((before+1))" "$OUT/client/aisbench_result.csv" > "$RUN/result.rows.csv"
 summary=(--run "$RUN" --expected-requests "$EXPECTED" --output-tokens 512
          --expected-concurrency 64 --dataset-label "$DATASET" --commit "$COMMIT")
@@ -129,6 +146,10 @@ else
     evidence=(status.json journal.jsonl routing-audit.json vllm.log execution-reference.json
               execution-verified.json audit.stderr.log)
 fi
+for counts in pool.before.json pool.after.json; do
+    if [[ -f "$RUN/$counts" ]]; then evidence+=("$counts"); fi
+done
+if [[ -f "$RUN/cache-capacity.prom" ]]; then evidence+=(cache-capacity.prom); fi
 if [[ -f "$RUN/store-media.json" ]]; then
     evidence+=(store-media.json)
     if [[ $arm == adaptive ]]; then

@@ -14,6 +14,7 @@ from smoke_active import correlated
 
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.store_load import STORE_MODES
+from kvcompass_ascend.store_media import LOCAL
 
 
 def record_probe(run, status, dispatch, client_id):
@@ -43,8 +44,14 @@ def main():
     )
     args = parser.parse_args()
     cfg = Config.load(args.config)
-    if not cfg.ssd_enabled or not cfg.engine_state_offload:
-        parser.error("supply the measured three-tier configuration")
+    # A local run must carry the positive, measured no-connector contract.
+    # An arbitrary non-offload config or a dropped pool does not qualify.
+    local = (getattr(cfg, "engine_contract", None) or {}).get("native_hbm") is True
+    if local:
+        if cfg.ssd_enabled or cfg.engine_state_offload or not (args.run / "store-media.json").is_file():
+            parser.error("local HBM requires its own no-connector calibration and media receipt")
+    elif not cfg.ssd_enabled or not cfg.engine_state_offload:
+        parser.error("supply the measured Store configuration")
     subprocess.run(
         [
             sys.executable,
@@ -77,7 +84,16 @@ def main():
     routing = status.get("store_routing", "baseline")
     if args.expect_routing and routing != args.expect_routing:
         raise SystemExit(f"expected {args.expect_routing} routing, got {routing}")
-    if routing != "baseline" and not status.get("shared_store_verified"):
+    if local:
+        if (
+            status.get("store_media_mode") != LOCAL
+            or status.get("shared_store_verified") is not False
+            or status.get("engine_state_offload") is not False
+            or status.get("ssd_enabled") is not False
+            or routing != "adaptive"
+        ):
+            raise SystemExit("expected active local HBM routing without an external store")
+    elif routing != "baseline" and not status.get("shared_store_verified"):
         raise SystemExit("DP replicas lack a verified shared store identity; inspect EngineState status")
     if routing in ("phases", "adaptive"):
         progress = status.get("engine_progress", [])
@@ -104,7 +120,11 @@ def main():
                 )
             )
             return
-        alignment = cfg.engine_contract["cache_transfer_granularity"]
+        alignment = (
+            cfg.engine_contract["geometry"]["hit_alignment_tokens"]
+            if local
+            else cfg.engine_contract["cache_transfer_granularity"]
+        )
         maximum = cfg.engine_contract["runtime_limits"]["max_model_len"]
         tokens = calibration_prompt(client, args.model, min(maximum - 1, max(2049, alignment * 2 + 1)))
         if complete(client, args, tokens, 0, "warm", [])["failed"]:
@@ -149,6 +169,7 @@ def main():
                 or row.get("explicit_rank") is not None
                 or row["request_id"] != end["request_id"]
                 or row["dispatch_rank"] != end["engine_index"]
+                or (local and end.get("actual_external_cached_tokens") != 0)
                 or end["engine_error"]
                 or end["abort_requested"]
             ):

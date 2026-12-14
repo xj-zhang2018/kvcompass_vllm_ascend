@@ -142,7 +142,7 @@ def commit_snapshot(discovery, staging, rank):
     for (_, name), node in target.nodes.items():
         if name in target.content:
             continue
-        if not discovery.cfg.ssd_enabled and node.media:
+        if not discovery.recover_ancestors and node.media:
             raise ValueError("snapshot lacks a resident prefix's ancestor descriptors")
         if node.parent is None or node.parent in target.content or node.effective_tier or node.external_tier:
             raise ValueError("inconsistent snapshot ancestor evidence")

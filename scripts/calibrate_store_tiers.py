@@ -20,6 +20,7 @@ from kvcompass_ascend.config import Config
 from kvcompass_ascend.engine_state import LayoutContractMismatch, reported_contract_errors
 from kvcompass_ascend.engine_subscriber import StateClient
 from kvcompass_ascend.index import token_bytes
+from kvcompass_ascend.store_media import SHM, SHM_FULL, business_fields
 
 
 def digest(value):
@@ -39,7 +40,9 @@ def media_histogram(media, keys):
     return dict(Counter("+".join(sorted(media[key])) or "NONE" for key in keys))
 
 
-def check_placement(tier, histogram):
+def check_placement(tier, histogram, *, media=None):
+    if media == SHM and (tier not in ("hbm", "dram") or set(histogram) != {"DRAM"}):
+        raise ValueError("host_shm calibration requires DRAM-only pool replicas and HBM/DRAM pairs")
     if tier == "ssd" and set(histogram) != {"SSD"}:
         raise ValueError(
             f"need SSD-only readable replicas for every fixture key before SSD read: {histogram}"
@@ -50,7 +53,7 @@ def check_placement(tier, histogram):
         )
 
 
-def check_evidence(row):
+def check_evidence(row, *, media=None):
     tier, hit = row["tier"], row["hit_tokens"]
     if tier not in ("hbm", "dram", "ssd") or type(hit) is not int or not 0 < hit < row["prompt_tokens"]:
         raise ValueError("invalid tier or matched prefix length")
@@ -72,7 +75,11 @@ def check_evidence(row):
         raise ValueError(f"MemCache counters reset or a rewarm failed: {delta}")
     if not row["media_before"] or sum(row["media_before"].values()) != row["key_count"]:
         raise ValueError("missing fixture shard observations")
-    check_placement(tier, row["media_before"])
+    if row.get("store_media_mode") != media:
+        raise ValueError("sample is from a different store media mode")
+    check_placement(tier, row["media_before"], media=media)
+    if media == SHM and row.get("media_after") != row["media_before"]:
+        raise ValueError("host_shm fixture replicas changed during measurement")
     # With every fixture key initially SSD-only, TP followers can hit DRAM after the first reader rewarms it.
     if (
         (tier == "hbm" and delta["get_hit_dram"] > 0)
@@ -152,6 +159,13 @@ def run_request(args, cfg, client, tokens):
         print(json.dumps(response))
         return
 
+    media = getattr(args, "media", None)
+    if media:
+        from store_media_check import current
+
+        physical = current(media)
+        if not cfg.namespace.startswith(f"{cfg.served_model}:{media}:"):
+            raise ValueError("use a measurement configuration generated for this store media mode")
     hit = args.hit_tokens if args.hit_tokens is not None else len(tokens) - 1
     if not 0 < hit < len(tokens):
         raise ValueError("--hit-tokens must be positive and smaller than the measured prompt")
@@ -192,7 +206,7 @@ def run_request(args, cfg, client, tokens):
             raise ValueError("manifest belongs to another MetaService")
         observed = time.monotonic()
         before = media_histogram(pool.media(keys), keys)
-        check_placement(args.tier, before)
+        check_placement(args.tier, before, media=media)
         counters_before = pool.counters()
         if time.monotonic() - observed > args.evidence_window_s:
             raise ValueError("pre-request metadata capture exceeded --evidence-window-s")
@@ -232,8 +246,10 @@ def run_request(args, cfg, client, tokens):
         media_before=before,
         media_after=after,
     )
+    if media:
+        row.update(store_media_mode=media, store_media_config_sha256=physical["config_sha256"])
     try:
-        check_evidence(row)
+        check_evidence(row, media=media)
     except ValueError as exc:
         raise ValueError(f"{rid}: {exc}") from exc
     args.samples.parent.mkdir(parents=True, exist_ok=True)
@@ -242,10 +258,16 @@ def run_request(args, cfg, client, tokens):
     print(json.dumps(row))
 
 
-def fit(rows):
+def fit(rows, *, media=None):
+    if media not in (None, SHM, SHM_FULL):
+        raise ValueError("unsupported reload calibration mode")
+    tiers = ("dram",) if media == SHM else ("dram", "ssd")
+    physical_digest = business_fields(media)["config_sha256"] if media else None
     pairs, request_ids, setups = defaultdict(dict), set(), set()
     for row in rows:
-        check_evidence(row)
+        check_evidence(row, media=media)
+        if media and row.get("store_media_config_sha256") != physical_digest:
+            raise ValueError("host_shm sample does not match the 16 GiB pool configuration")
         pair, tier = pairs[row["pair"]], row["tier"]
         if tier in pair or row["request_id"] in request_ids:
             raise ValueError("repeated request ID or duplicate tier within a pair")
@@ -279,20 +301,28 @@ def fit(rows):
         raise ValueError(
             "need one fixed API and EngineCore epoch, configuration, MetaService, model and rank"
         )
-    by_length = defaultdict(lambda: {"dram": [], "ssd": []})
+    by_length = defaultdict(lambda: {tier: [] for tier in tiers})
     for name, pair in pairs.items():
-        if set(pair) != {"hbm", "dram", "ssd"}:
-            raise ValueError(f"incomplete HBM/DRAM/SSD comparison: {name}")
+        if set(pair) != {"hbm", *tiers}:
+            required = "HBM/DRAM" if media == SHM else "HBM/DRAM/SSD"
+            raise ValueError(f"incomplete {required} comparison: {name}")
         for field in ("prompt_sha256", "prompt_tokens", "hit_tokens", "manifest_sha256"):
             if len({r[field] for r in pair.values()}) != 1:
                 raise ValueError(f"{name}: prompt, shard set or amount of remaining prefill differs")
         hbm = pair["hbm"]
-        for tier in ("dram", "ssd"):
+        for tier in tiers:
             by_length[hbm["hit_tokens"]][tier].append(pair[tier]["ttft_ms"] - hbm["ttft_ms"])
     if len(by_length) < 2 or any(len(x["dram"]) < 3 for x in by_length.values()):
         raise ValueError("need at least two matched hit lengths and three complete comparisons per length")
     report = {"fit_quality": {}}
-    for tier, field in (("dram", "gamma_ms_per_token"), ("ssd", "ssd_gamma_ms_per_token")):
+    if media:
+        report.update(
+            store_media_mode=media,
+            store_media_config_sha256=physical_digest,
+            ssd_calibrated=media == SHM_FULL,
+        )
+    for tier in tiers:
+        field = "gamma_ms_per_token" if tier == "dram" else "ssd_gamma_ms_per_token"
         medians = {length: statistics.median(v[tier]) for length, v in by_length.items()}
         # The deployed model charges gamma * matched tokens; its intercept is fixed at zero.
         slope = sum(n * v for n, v in medians.items()) / sum(n * n for n in medians)
@@ -355,6 +385,7 @@ def main():
             p.add_argument("--expect-cold", action="store_true")
         if name in ("sample", "fit"):
             p.add_argument("--samples", type=Path, required=True)
+            p.add_argument("--media", choices=(SHM, SHM_FULL))
         if name == "sample":
             p.add_argument("--tier", choices=["hbm", "dram", "ssd"], required=True)
             p.add_argument("--journal", type=Path, required=True)
@@ -364,7 +395,8 @@ def main():
             p.add_argument("--evidence-window-s", type=float, default=10)
     args = parser.parse_args()
     if args.command == "fit":
-        result = fit([json.loads(row) for row in args.samples.read_text().splitlines() if row.strip()])
+        rows = [json.loads(row) for row in args.samples.read_text().splitlines() if row.strip()]
+        result = fit(rows, media=args.media)
         write_new(args.output, result)
         print(json.dumps(result, indent=2))
         return

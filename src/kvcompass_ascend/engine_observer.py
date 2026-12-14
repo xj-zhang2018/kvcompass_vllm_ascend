@@ -169,9 +169,9 @@ def install_engine_state(
     if getattr(scheduler, "_kvcompass_engine_registry", None) is not None:
         return scheduler._kvcompass_engine_registry
     offload = layout.get("engine_state_offload", False)
+    modern = str(layout.get("vllm_version", "")).split(".")[:2] == ["0", "30"]
     if offload:
         validate_offload_connector(scheduler, layout)
-        modern = str(layout.get("vllm_version", "")).split(".")[:2] == ["0", "30"]
         if modern and {group["kind"] for group in layout["groups"]} == {"full_attention", "mamba"}:
             from .store_checkpoint import install_store_checkpoint_split
             from .store_checkpoint_progress import install_store_checkpoint_progress
@@ -200,11 +200,14 @@ def install_engine_state(
     if any(not pool.enable_kv_cache_events for pool in pools):
         raise ValueError("authoritative engine state requires native KV cache events on every pool")
     store_progress = None
-    if offload:
-        if modern and configured_store_mode() in ("phases", "adaptive"):
+    if (offload and modern) or registry.contract.get("native_hbm"):
+        # A connector-free deployment can use the same phase samples and
+        # decode cadence. It never installs allocation or receive hooks.
+        if configured_store_mode() in ("phases", "adaptive"):
             from .store_progress import StoreProgress
 
-            store_progress = StoreProgress()
+            store_progress = StoreProgress(native_hbm=not offload)
+    if offload:
         observe_offload_admission(scheduler, registry, store_progress)
         registry.progress = {"available": False, "reason": "store progress disabled"}
     cursors, retired = {}, {}

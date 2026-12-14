@@ -44,6 +44,15 @@ def _range_category(line):
 
 
 def _markers(line):
+    if "InitBm Internal create bm failed" in line or "HOST_SHM op type only supports" in line:
+        yield "init_bm"
+    elif "ERROR" in line and "[HYBM" in line and "rdma" not in line.lower() and "not register" not in line:
+        yield "hybm_error"
+    if "DirStore capacity exceeded" in line or (
+        "BatchFlushToSsd" in line
+        and any(int(n) < int(total) for n, total in re.findall(r"success=(\d+)/(\d+)", line))
+    ):
+        yield "ssd_write"
     if "not register" in line:
         if "GetRegAddress" in line and "Input address not register" in line:
             yield "GetRegAddress"
@@ -88,7 +97,11 @@ def scan_transport(path):
     if not nonempty:
         raise ValueError("empty log")
     issues = []
-    if counts.keys() - {"put", "get", "load_failure"}:
+    if counts["init_bm"] or counts["hybm_error"]:
+        issues.append("HYBM 共享内存初始化或传输失败")
+    if counts["ssd_write"]:
+        issues.append("SSD 容量不足或刷盘失败")
+    if counts.keys() - {"put", "get", "load_failure", "init_bm", "hybm_error", "ssd_write"}:
         issues.append("HYBM RDMA 地址或传输失败")
     if counts["get"] or counts["load_failure"]:
         issues.append("KV 回载失败")

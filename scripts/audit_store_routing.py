@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from analyze_router_log import distribution
 
 from kvcompass_ascend.phase_trace import Timeline
+from kvcompass_ascend.store_media import BUSINESS, LOCAL, SHM
 
 
 def ratio(numerator, denominator):
@@ -305,6 +306,15 @@ def assess(rows, status=None, output_tokens=None, expected_requests=None, probes
     if any(status.get(key, start.get(key)) != start.get(key) for key in ("pid", "config_sha256")):
         raise ValueError("status and journal belong to different API epochs or configurations")
     issues = Counter()
+    media = start.get("store_media_mode")
+    if media == LOCAL:
+        # Include warmup and health probes. With no connector even one
+        # external hit contradicts the declared scope of the whole run.
+        for row in rows:
+            if row.get("type") == "finish":
+                external = row.get("actual_external_cached_tokens")
+                if not is_count(external) or external:
+                    issues["unverified_local_only_completion"] += 1
     dropped = status.get("counters", {}).get("journal_dropped", 0)
     if dropped:
         issues["journal_dropped"] = dropped
@@ -348,6 +358,7 @@ def assess(rows, status=None, output_tokens=None, expected_requests=None, probes
     return {
         "pid": start.get("pid"),
         "config_sha256": start.get("config_sha256"),
+        **({"store_media_mode": media} if media in BUSINESS else {}),
         "store_routing": start.get("store_routing", "legacy"),
         "requested_output_tokens_filter": output_tokens,
         "expected_requests": expected_requests,
@@ -386,8 +397,12 @@ def assess(rows, status=None, output_tokens=None, expected_requests=None, probes
         **store_summary(requests),
         "scope": (
             "Unpinned requests excluding recorded checks and verified warmups. Rank loads use API intervals. "
-            "Native comparisons use the same dispatch's preview. External hits combine DRAM and SSD. "
-            "Reload prices are estimates. Invalidations and journal drops cover the full API epoch. "
+            "Native comparisons use the same dispatch's preview. "
+            + {
+                LOCAL: "Local HBM only, no connector or external hits. ",
+                SHM: "External hits are shared-memory DRAM only. ",
+            }.get(media, "External hits combine DRAM and SSD. ")
+            + "Reload prices are estimates. Invalidations and journal drops cover the full API epoch. "
             "Stale-event delays measure temporal proximity only. Selection timings are per dispatch."
         ),
     }

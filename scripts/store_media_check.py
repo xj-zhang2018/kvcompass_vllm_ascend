@@ -7,15 +7,26 @@ import json
 import os
 from pathlib import Path
 
-from prepare_store_media import read_allocations
+from prepare_store_media import _digest, read_allocations
 from store_reference import RECEIPT, compare, read_profile
 
-from kvcompass_ascend.store_media import FULL, REDUCED, pool_config
+from kvcompass_ascend.config import Config
+from kvcompass_ascend.store_media import (
+    BUSINESS,
+    DRAM_16,
+    FULL,
+    LOCAL,
+    REDUCED,
+    SHM,
+    SHM_FULL,
+    pool_config,
+    validate_business_fields,
+)
 
 MANIFEST = "store-media.json"
 # Fixed v3 experiment profile. Never resize a pool or rewrite a server config.
-V3_DRAM_BYTES = 16 * 1024**3
-LOCAL = "/usr/local/memcache_hybrid/latest/config/mmc-local.conf"
+V3_DRAM_BYTES = DRAM_16
+LOCAL_CONFIG = "/usr/local/memcache_hybrid/latest/config/mmc-local.conf"
 BACKEND = Path("distributed/kv_transfer/kv_pool/ascend_store/backend/memcache_backend.py")
 
 
@@ -57,7 +68,7 @@ def allocation_medium(path):
 def check_v3_dram(fields):
     # HBM-only has no DRAM by definition. Keep historical logs readable and
     # validate the experiment at launch, verification and pair comparison.
-    if fields["mode"] != "hbm" and fields["dram_bytes"] != V3_DRAM_BYTES:
+    if fields["mode"] not in ("hbm", LOCAL) and fields["dram_bytes"] != V3_DRAM_BYTES:
         raise ValueError(
             f"v3 {fields['mode']} requires 16 GiB DRAM, got {fields['dram_bytes']} bytes. "
             "No configuration has been changed."
@@ -65,15 +76,75 @@ def check_v3_dram(fields):
 
 
 def current(mode):
-    fields = pool_config(os.getenv("MMC_LOCAL_CONFIG_PATH", LOCAL), mode)
+    fields = pool_config(os.getenv("MMC_LOCAL_CONFIG_PATH", LOCAL_CONFIG), mode)
     check_v3_dram(fields)
-    if allocation_medium(installed_backend()) != fields["media"]:
+    if mode != LOCAL and allocation_medium(installed_backend()) != fields["media"]:
         raise ValueError(f"MemcacheBackend.batch_alloc must use media={fields['media']} for {mode}")
     return fields
 
 
+CALIBRATION = "business-calibration.json"
+
+
+def calibration_manifest(work, fields):
+    validate_business_fields(fields)
+    mode = fields["mode"]
+    cfg = Config.load(work / "active.json")
+    contract = cfg.engine_contract or {}
+    if (
+        not cfg.affinity_enabled
+        or not cfg.engine_state_enabled
+        or cfg.engine_state_offload != (mode != LOCAL)
+        or cfg.cpu_enabled != (mode != LOCAL)
+        or cfg.ssd_enabled != (mode != LOCAL)
+        or bool(contract.get("native_hbm")) != (mode == LOCAL)
+        or not cfg.namespace.startswith(f"{cfg.served_model}:{mode}:")
+    ):
+        raise ValueError("wrong business calibration or layout")
+    files = ["active.json", "bootstrap/vllm.log", "prefill.json", "bootstrap/store-media.json"]
+    bootstrap = json.loads((work / "bootstrap/store-media.json").read_text())
+    if bootstrap != dict(fields, arm="bootstrap"):
+        raise ValueError("business bootstrap is not from this physical mode")
+    if mode in (SHM, SHM_FULL):
+        files.extend(["measure.json", "samples.jsonl", "reload.json"])
+        reload = json.loads((work / "reload.json").read_text())
+        if (
+            reload.get("store_media_mode") != mode
+            or (mode == SHM and reload.get("ssd_calibrated") is not False)
+            or (
+                mode == SHM_FULL
+                and (
+                    reload.get("ssd_calibrated") is not True
+                    or reload.get("ssd_gamma_ms_per_token") != cfg.ssd_gamma_ms_per_token
+                )
+            )
+            or reload.get("store_media_config_sha256") != fields["config_sha256"]
+            or reload.get("gamma_ms_per_token") != cfg.gamma_ms_per_token
+            or reload.get("config_sha256") != Config.load(work / "measure.json").fingerprint()
+        ):
+            raise ValueError("missing host_shm DRAM calibration or wrong pool")
+    else:
+        files.append("bootstrap/cache-capacity.prom")
+    return dict(schema=1, physical=fields, files={name: _digest(work / name) for name in files})
+
+
+def verify_business_calibration(work, fields):
+    work = Path(work)
+    actual = calibration_manifest(work, fields)
+    if json.loads((work / CALIBRATION).read_text()) != actual:
+        raise ValueError("business calibration changed, keep calibrations isolated")
+
+
+def seal_business_calibration(work, mode):
+    record = calibration_manifest(work, current(mode))
+    with (work / CALIBRATION).open("x") as stream:
+        json.dump(record, stream, indent=2)
+
+
 def prepare(run, mode, offonly):
     fields = current(mode)
+    if mode in BUSINESS:
+        verify_business_calibration(run.parent, fields)
     # A per-mode offonly reference may have a different local KV block count.
     # Never borrow the *physical* allocation from a three-tier bootstrap.
     if not offonly and (run.parent / "media-reference.json").is_file():
@@ -92,6 +163,12 @@ def verify(run, *, offonly=False, status=None):
     expected = current(mode)
     if info != dict(expected, arm="offonly" if offonly else "adaptive"):
         raise ValueError("pool settings, batch_alloc media or requested arm changed")
+    if mode in BUSINESS:
+        verify_business_calibration(run.parent, expected)
+    if mode == LOCAL:
+        from business_capacity import capture
+
+        capture(run, json.loads((run / RECEIPT).read_text())["workers"])
     verify_logs(run, info, offonly=offonly)
     if not offonly:
         if status is None:
@@ -106,7 +183,11 @@ def verify(run, *, offonly=False, status=None):
 def verify_logs(run, info, *, offonly=False):
     """Repeat the runtime checks from the evidence archive without a live server."""
     log = run / ("deploy.log" if offonly else "vllm.log")
-    if read_allocations(log) != (info["hbm_bytes"], info["dram_bytes"]):
+    if info["mode"] == LOCAL:
+        from business_capacity import verify_capacity
+
+        verify_capacity(run, json.loads((run / RECEIPT).read_text())["workers"])
+    elif read_allocations(log) != (info["hbm_bytes"], info["dram_bytes"]):
         raise ValueError("runtime MemCache HBM/DRAM allocations differ from requested mode")
     if offonly:
         if (run / "status.json").exists() or (run / "journal.jsonl").exists():
@@ -121,7 +202,10 @@ def verify_logs(run, info, *, offonly=False):
         reference = json.loads((run / RECEIPT).read_text())
         if not isinstance(reference, dict) or reference.keys() != actual.keys():
             raise ValueError("incomplete pure offload execution reference")
-        compare(dict(reference, pool_blocks=actual["pool_blocks"]), actual)
+        if info["mode"] in BUSINESS:
+            compare(reference, actual)
+        else:
+            compare(dict(reference, pool_blocks=actual["pool_blocks"]), actual)
 
 
 def main():

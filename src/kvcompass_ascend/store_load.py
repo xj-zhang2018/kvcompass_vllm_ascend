@@ -8,6 +8,7 @@ from statistics import median
 
 from .shared_store import verified_observation
 from .store_admission import instantaneous_decode_ms
+from .store_confidence import verified_local_views
 
 STORE_MODES = ("baseline", "directory", "phases", "adaptive")
 
@@ -191,12 +192,15 @@ class StoreLoad:
             self.adaptive
             and total
             and any(self.cadence)
-            and all(
-                discovery.fresh(r)
-                and verified_observation(s, now)
-                and s.store_identity == states[0].store_identity
-                and s.contract == states[0].contract
-                for r, s in enumerate(states)
+            and (
+                verified_local_views(discovery)
+                or all(
+                    discovery.fresh(r)
+                    and verified_observation(s, now)
+                    and s.store_identity == states[0].store_identity
+                    and s.contract == states[0].contract
+                    for r, s in enumerate(states)
+                )
             )
         ):
             # Average concurrency seen by a sequence, so a single lightweight

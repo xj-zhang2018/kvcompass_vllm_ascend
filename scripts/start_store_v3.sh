@@ -6,13 +6,22 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 media=()
 arm=()
 stop_after=0
+foreground=0
 log=vllm.log
 if [[ ${1:-} == --media && $# -ge 2 ]]; then
+    case "$2" in
+        local-hbm|host-shm|host-shm-ssd|hbm-dram-ssd) ;;
+        *) echo '仅 HBM 使用 local-hbm，禁止使用旧的池内 HBM 配置。' >&2; exit 2 ;;
+    esac
     media=(--media "$2")
     shift 2
     if [[ ${1:-} == --offonly ]]; then
         arm=(--offonly)
         log=deploy.log
+        shift
+    fi
+    if [[ ${1:-} == --foreground ]]; then
+        foreground=1
         shift
     fi
     if [[ ${1:-} == --stop-after-benchmark ]]; then
@@ -21,7 +30,7 @@ if [[ ${1:-} == --media && $# -ge 2 ]]; then
     fi
 fi
 if [[ $# != 3 && ( $# != 1 || $stop_after == 1 ) ]]; then
-    echo 'usage: bash scripts/start_store_v3.sh [--media hbm|hbm-dram|hbm-dram-ssd [--offonly] [--stop-after-benchmark]] NEW_RUN [AISBENCH_DIR V3_DATASET]' >&2
+    echo 'usage: bash scripts/start_store_v3.sh [--media local-hbm|host-shm|host-shm-ssd|hbm-dram-ssd [--offonly] [--stop-after-benchmark]] NEW_RUN [AISBENCH_DIR V3_DATASET]' >&2
     exit 2
 fi
 export RUN
@@ -47,8 +56,9 @@ python -m kvcompass_ascend.installation --source-root "$PWD" --quiet
 export no_proxy="localhost,127.0.0.1,.huawei.com"
 export NO_PROXY="$no_proxy"
 export MODEL_PATH=/softwarePlatform/models_directory/Qwen3.8-9B-Distill
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf
-export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-meta.conf
+# The matrix passes a private per-trial config. The original v3 default is unchanged.
+export MMC_LOCAL_CONFIG_PATH="${KVCOMPASS_TRIAL_MMC_LOCAL:-/usr/local/memcache_hybrid/latest/config/mmc-local.conf}"
+export MMC_META_CONFIG_PATH="${KVCOMPASS_TRIAL_MMC_META:-/usr/local/memcache_hybrid/latest/config/mmc-meta.conf}"
 export SERVED_MODEL_NAME=qwen3.8 DP_SIZE=4 TP_SIZE=2
 export DEVICE_IDS=0,1,2,3,4,5,6,7 PYTHONHASHSEED=0
 export MAX_MODEL_LEN=262144 MAX_NUM_BATCHED_TOKENS=4096 MAX_NUM_SEQS=128
@@ -73,7 +83,7 @@ setsid python scripts/serve_store_tiers.py active --config "$CFG" --run "$RUN" \
   "${media[@]}" "${arm[@]}" </dev/null >"$RUN/$log" 2>&1 &
 service_pid=$!
 echo "$service_pid" >"$RUN/service.pid"
-if (( stop_after )); then
+if (( stop_after || foreground )); then
     # Only signal this shell's own live job. Do not trust an old pid file or
     # kill processes by name/port. A failed trial must also release its server.
     stop_trial_server() {
@@ -97,7 +107,7 @@ if (( stop_after )); then
         fi
         # An asynchronous store error can arrive after the live summary.
         # A late fault must also prevent the next arm from being started.
-        if (( exit_code == 0 )) && ! python scripts/store_transport.py --log "$RUN/$log" >"$RUN/transport-final.txt"; then
+        if (( stop_after && exit_code == 0 )) && ! python scripts/store_transport.py --log "$RUN/$log" >"$RUN/transport-final.txt"; then
             echo 1 >"$RUN/trial.exit"
             if [[ -f "$RUN/evidence.tgz" ]]; then
                 mv "$RUN/evidence.tgz" "$RUN/evidence-before-stop.tgz"
@@ -130,4 +140,7 @@ if (( ! ${#arm[@]} )); then cat "$RUN/execution-verified.json"; fi
 echo
 if [[ $# == 3 ]]; then
     bash scripts/bench_store_hit50.sh "${arm[@]}" "$RUN" "$2" "$3"
+fi
+if (( foreground )); then
+    wait "$service_pid"
 fi

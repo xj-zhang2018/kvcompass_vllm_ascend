@@ -14,6 +14,7 @@ import zmq
 
 from .events import hash_id
 from .index import token_bytes
+from .store_media import LOCAL, media_scope
 
 SCHEMA = "kvcompass-engine-state-v1"
 LAYOUT_SCHEMA = "engine-layout-v2"
@@ -38,6 +39,9 @@ def layout_contract(layout):
     tiers = layout.get("ssd_enabled", False)
     if type(tiers) is not bool or (tiers and not offload):
         raise ValueError("storage tier evidence requires offload EngineState")
+    native = layout.get("native_hbm", False)
+    if type(native) is not bool or (native and offload):
+        raise ValueError("native HBM layout cannot have a connector")
     granularity = layout.get("cache_transfer_granularity")
     if tiers and (type(granularity) is not int or granularity <= 0):
         raise ValueError("tier observer requires native cache transfer granularity")
@@ -90,7 +94,7 @@ def layout_contract(layout):
                 or len(keys) != len(set(keys))
             ):
                 raise ValueError("invalid physical shard prefixes in store key contract")
-    if tiers:
+    if tiers or native:
         eagle_ids = layout.get("eagle_full_group_ids")
         full_ids = {g["group_idx"] for g in groups if g["kind"] == "full_attention"}
         if not isinstance(eagle_ids, list) or any(type(i) is not int or i not in full_ids for i in eagle_ids):
@@ -139,6 +143,7 @@ def layout_contract(layout):
         tensor_parallel_size=layout.get("tp_size"),
         **({"vllm_abi": layout["vllm_abi"]} if layout.get("vllm_abi") else {}),
         **({"engine_state_offload": True} if offload else {}),
+        **(dict(native_hbm=True, eagle_full_group_ids=sorted(set(eagle_ids))) if native else {}),
         **(
             {"store_checkpoint_split": copy.deepcopy(layout["store_checkpoint_split"])}
             if "store_checkpoint_split" in layout
@@ -221,6 +226,19 @@ def validate_contract(contract, cfg):
         raise ValueError("engine_state_offload contract differs from configuration")
     if contract.get("ssd_enabled", False) is not cfg.ssd_enabled:
         raise ValueError("storage tier observer differs from configuration")
+    native = contract.get("native_hbm", False)
+    if type(native) is not bool or (
+        native
+        and (
+            not cfg.engine_state_enabled
+            or cfg.engine_state_offload
+            or cfg.cpu_enabled
+            or cfg.migration_enabled
+            or cfg.index_backend != "exact"
+            or cfg.hbm_load_mode != "off"
+        )
+    ):
+        raise ValueError("native HBM requires standalone exact EngineState without external tiers")
     if "store_checkpoint_split" in contract:
         split = contract["store_checkpoint_split"]
         if (
@@ -254,7 +272,7 @@ def validate_contract(contract, cfg):
         if type(group.get("block_size")) is not int or group["block_size"] <= 0:
             raise ValueError("invalid actual group block size")
         modes[index] = "full" if group["kind"] == "full_attention" else "checkpoint"
-    if cfg.ssd_enabled:
+    if cfg.ssd_enabled or native:
         eagle_ids = contract.get("eagle_full_group_ids")
         if not isinstance(eagle_ids, list) or any(
             type(i) is not int or modes.get(i) != "full" for i in eagle_ids
@@ -292,6 +310,9 @@ class EngineRegistry:
     ):
         self.layout = copy.deepcopy(layout)
         self.contract = layout_contract(layout)
+        self.local_scope = media_scope() if self.contract.get("native_hbm") else {}
+        if self.contract.get("native_hbm") and self.local_scope.get("store_media_mode") != LOCAL:
+            raise ValueError("native HBM requires the local HBM configuration receipt")
         self.epoch = layout["engine_epoch"]
         self.rank = layout["rank"]
         self.max_nodes, self.log_bytes, self.log_entries = max_nodes, log_bytes, log_entries
@@ -527,6 +548,7 @@ class EngineRegistry:
             if kind == "hello":
                 return {
                     **result,
+                    **self.local_scope,
                     **getattr(self.tier_observer, "media_scope", {}),
                     "execution": self.layout.get("execution"),
                     "contract": self.contract,
@@ -579,7 +601,7 @@ class EngineRegistry:
                 if caught_up and "ancestor_hashes" in body:
                     names = body["ancestor_hashes"]
                     if (
-                        not self.contract.get("ssd_enabled")
+                        not (self.contract.get("ssd_enabled") or self.local_scope)
                         or not isinstance(names, list)
                         or not 0 < len(names) <= ANCESTOR_BATCH
                         or not all(isinstance(name, str) for name in names)

@@ -6,6 +6,22 @@ import time
 from .shared_store import verified_observation
 
 
+def verified_local_views(discovery):
+    """Verify all private engine directories without manufacturing a shared pool."""
+    return getattr(discovery, "native_hbm", False) and all(
+        discovery.fresh(rank)
+        and state.engine_epoch
+        and state.store_identity is None
+        and getattr(state, "contract", None) == discovery.cfg.engine_contract
+        for rank, state in enumerate(discovery.ranks)
+    )
+
+
+def routing_verified(confidence):
+    """Admission can use either homogeneous local views or verified shared-pool evidence."""
+    return confidence["pool_verified"] or confidence.get("local_views_verified", False)
+
+
 class StoreConfidence:
     """A replica only owns its HBM estimate. The common pool owns DRAM and SSD.
 
@@ -23,6 +39,7 @@ class StoreConfidence:
         self.generations = None
         self.generation = 0
         self.pool_verified = False
+        self.local_views_verified = None
 
     def sync(self, generations, *, verified=True):
         """Fence late completions on engine restart, directory reset or pool change."""
@@ -54,12 +71,19 @@ class StoreConfidence:
                 for r, s in enumerate(states)
             ),
         )
+        if getattr(discovery, "native_hbm", False):
+            self.local_views_verified = verified_local_views(discovery)
 
     def status(self):
         # A numeric generation can be journalled without exposing pool identifiers.
         return dict(
             generation=self.generation,
             pool_verified=self.pool_verified,
+            **(
+                {"local_views_verified": self.local_views_verified}
+                if self.local_views_verified is not None
+                else {}
+            ),
             hbm=self.hbm[:],
             dram=self.external[0],
             ssd=self.external[1],

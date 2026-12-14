@@ -23,6 +23,7 @@ from .checkpoint_observer import install_checkpoint_observer
 from .engine_events import enable_local_pool_events, install_pool_event_adapter
 from .hybrid_retention import configure_retention
 from .layout import capacity_profile, resolve_dp_rank, resolve_global_dp_size
+from .store_media import LOCAL, MODE_ENV
 
 
 class InspectAsyncScheduler(AsyncScheduler):
@@ -166,31 +167,45 @@ class InspectAsyncScheduler(AsyncScheduler):
                 raise ValueError("KVCOMPASS_ENGINE_STATE_OFFLOAD requires KVCOMPASS_ENGINE_STATE_ENABLED=1")
             record["engine_state_offload"] = True
         local_events = os.environ.get("KVCOMPASS_ENGINE_STATE_LOCAL_EVENTS", "0")
+        standalone = os.environ.get(MODE_ENV) == LOCAL
+        if standalone:
+            if (
+                state_enabled != "1"
+                or state_offload != "0"
+                or local_events != "1"
+                or str(vllm_version).split(".")[:2] != ["0", "30"]
+            ):
+                raise ValueError("local HBM requires vLLM 0.30 and local EngineState events without offload")
+            record["native_hbm"] = True
+            record["engine_state_offload"] = False
+            record["ssd_enabled"] = False
         if local_events not in ("0", "1"):
             raise ValueError("KVCOMPASS_ENGINE_STATE_LOCAL_EVENTS must be 0/1")
         if local_events == "1":
-            if state_offload != "1" or legacy:
+            if not standalone and (state_offload != "1" or legacy):
                 raise ValueError("local pool events require modern offload EngineState")
-            enable_local_pool_events(self, pools)
+            enable_local_pool_events(self, pools, standalone=standalone)
             record["engine_state_event_source"] = "local_block_pools"
-            record["ascend_store_kv_events"] = self.connector.connector_scheduler.enable_kv_events
+            if not standalone:
+                record["ascend_store_kv_events"] = self.connector.connector_scheduler.enable_kv_events
             record["prefix_caching_hash_algo"] = self.cache_config.prefix_caching_hash_algo
         tier_flag = os.environ.get("KVCOMPASS_SSD_ENABLED", "0")
         if tier_flag not in ("0", "1") or (tier_flag == "1" and state_offload != "1"):
             raise ValueError("KVCOMPASS_SSD_ENABLED requires 0/1 and offload EngineState when enabled")
-        if tier_flag == "1" or local_events == "1":
+        if not standalone and (tier_flag == "1" or local_events == "1"):
             pool_scheduler = getattr(getattr(self, "connector", None), "connector_scheduler", None)
             record["cache_transfer_granularity"] = getattr(pool_scheduler, "cache_transfer_granularity", None)
         if tier_flag == "1":
             record["ssd_enabled"] = True
-            # Ascend propagates the EAGLE/MTP decision to merged groups.
+        if standalone or tier_flag == "1":
+            # Native managers own the EAGLE/MTP decision, even without a connector.
             managers = self.kv_cache_manager.coordinator.single_type_managers
             record["eagle_full_group_ids"] = [
                 g["group_idx"]
                 for g in groups
                 if g["kind"] == "full_attention" and managers[g["group_idx"]].use_eagle
             ]
-            if not legacy:
+            if not legacy and not standalone:
                 # v0.30 passes only the block-aligned local hit to AscendStore.
                 record["store_hbm_prefix_alignment"] = self.block_size
                 record["store_use_eagle"] = pool_scheduler.use_eagle

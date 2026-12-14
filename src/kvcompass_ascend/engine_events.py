@@ -10,16 +10,19 @@ from functools import wraps
 LOG = logging.getLogger("vllm.kvcompass_ascend.engine_events")
 
 
-def enable_local_pool_events(scheduler, pools):
-    """Keep global AscendStore events off while observing native EngineCore HBM events."""
+def enable_local_pool_events(scheduler, pools, *, standalone=False):
+    """Observe EngineCore HBM events without enabling the global publisher or connector events."""
     config = scheduler.kv_events_config
-    connector_scheduler = getattr(scheduler.connector, "connector_scheduler", None)
+    connector = getattr(scheduler, "connector", None)
+    connector_scheduler = getattr(connector, "connector_scheduler", None)
+    if standalone and (connector is not None or scheduler.vllm_config.kv_transfer_config is not None):
+        raise ValueError("local HBM requires no KV connector")
     if (
         config is None
         or config.enable_kv_cache_events is not False
         or config.publisher != "null"
         or scheduler.enable_kv_cache_events is not False
-        or getattr(connector_scheduler, "enable_kv_events", None) is not False
+        or (not standalone and getattr(connector_scheduler, "enable_kv_events", None) is not False)
     ):
         raise ValueError("local pool events require disabled AscendStore events and the null publisher")
     # AscendStore workers use the shared launch config. Only these EngineCore-local

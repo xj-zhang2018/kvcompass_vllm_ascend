@@ -75,10 +75,15 @@ def parse_load_metrics(text: str, workers: int, *, pressure=None) -> tuple[list[
 class RouterPolicy:
     def __init__(self, cfg, discovery, *, store_routing="baseline"):
         self.cfg, self.discovery = cfg, discovery
-        if store_routing not in STORE_MODES or (store_routing != "baseline" and not cfg.ssd_enabled):
+        self.native_hbm = getattr(discovery, "native_hbm", False)
+        if store_routing not in STORE_MODES or (
+            store_routing != "baseline" and not (cfg.ssd_enabled or self.native_hbm)
+        ):
             raise ValueError("store routing requires calibrated AscendStore tiers and a supported mode")
         self.store_routing = store_routing
-        self.local_hbm_only = getattr(discovery, "media_scope", {}).get("store_media_mode") == "hbm"
+        self.local_hbm_only = (
+            self.native_hbm or getattr(discovery, "media_scope", {}).get("store_media_mode") == "hbm"
+        )
         self.store_load = None
         if store_routing in ("phases", "adaptive"):
             if cfg.load_model != "legacy" or cfg.prefill_reservation_release != "first_token":
@@ -184,7 +189,7 @@ class RouterPolicy:
         # the extra prompt positions once so we can price the two separately.
         lookahead = []
         query_lengths = cuts
-        if self.cfg.ssd_enabled:
+        if self.cfg.ssd_enabled or self.native_hbm:
             for state in self.discovery.ranks:
                 contract = getattr(state, "contract", {})
                 flagged = contract.get("eagle_full_group_ids", ())
@@ -194,7 +199,7 @@ class RouterPolicy:
                         (
                             g["group_idx"],
                             min(g["block_size"], alignment or g["block_size"])
-                            if "store_hbm_prefix_alignment" in contract
+                            if self.native_hbm or "store_hbm_prefix_alignment" in contract
                             else g["block_size"],
                         )
                         for g in contract.get("groups", ())
@@ -226,11 +231,11 @@ class RouterPolicy:
                 tokens, query_lengths, self.cfg.namespace, trusted_token_ids=self.trusted_token_ids
             )
         hashed = time.perf_counter_ns() if started else 0
-        shared = self.store_routing != "baseline"
+        shared = not self.native_hbm and self.store_routing != "baseline"
         candidates = []
         local_prefixes = [0] * self.cfg.workers if self.cfg.ssd_enabled and not shared else None
-        matched_keys = [None] * self.cfg.workers if tier_tokens is not None and not shared else None
-        max_tier = SSD if self.cfg.ssd_enabled else DRAM
+        matched_keys = [None] * self.cfg.workers if tier_tokens is not None and local_prefixes else None
+        max_tier = HBM if self.native_hbm else (SSD if self.cfg.ssd_enabled else DRAM)
         for cut in cuts:
             key = keys[cut]
             packed = self.discovery.index.lookup(key)
@@ -252,7 +257,7 @@ class RouterPolicy:
                         if usable <= matches[r]:
                             continue
                         tier = NONE  # An exact local HBM hit at N is never queried.
-                    elif tier == HBM and self.cfg.ssd_enabled:
+                    elif tier == HBM and (self.cfg.ssd_enabled or self.native_hbm):
                         state = self.discovery.ranks[r]
                         geometry = getattr(state, "contract", {}).get("geometry", {})
                         alignment = geometry.get("hit_alignment_tokens", 1)
@@ -261,7 +266,7 @@ class RouterPolicy:
                             for group, size in lookahead[r]
                         ):
                             tier = NONE
-                    if shared and tier != HBM:
+                    if (shared or self.native_hbm) and tier != HBM:
                         continue
                     if self.cfg.ssd_enabled and tier != HBM:
                         tier = self.discovery.external_tier(r, key, local_prefixes[r])
@@ -275,7 +280,14 @@ class RouterPolicy:
                         matched_keys[r] = key
                     if local_prefixes is not None and tier == HBM:
                         local_prefixes[r] = cut
-        if shared:
+        if self.native_hbm:
+            # Reuse evidence is private to the holder. No shared-directory
+            # extension, external suffix or transfer alignment is involved.
+            if tier_tokens is not None:
+                tier_tokens[:] = [(n, 0, 0) for n in matches]
+            if store is not None:
+                store["external_sources"] = [None] * self.cfg.workers
+        elif shared:
             sources = extend_shared_prefixes(
                 self.discovery,
                 () if self.local_hbm_only else candidates,
@@ -318,7 +330,7 @@ class RouterPolicy:
                 None, zero[:], zero[:], zero[:], zero[:], 0.0, "internal", [1.0] * self.cfg.workers
             )
         store = dict(mode=self.store_routing) if self.store_routing != "baseline" else None
-        tier_tokens = [(0, 0, 0)] * self.cfg.workers if self.cfg.ssd_enabled else None
+        tier_tokens = [(0, 0, 0)] * self.cfg.workers if self.cfg.ssd_enabled or self.native_hbm else None
         if not allow_affinity:
             matches, tiers = [0] * self.cfg.workers, [NONE] * self.cfg.workers
         elif tier_tokens is None:
@@ -412,7 +424,7 @@ class RouterPolicy:
             timing,
             forecasts if self.cfg.load_model == "calibrated_phase" else None,
             tier_tokens=tier_tokens,
-            reload_ms=reloads if self.cfg.cpu_enabled else None,
+            reload_ms=reloads if self.cfg.cpu_enabled or self.native_hbm else None,
             store=store,
         )
         self.engine_forecast = None

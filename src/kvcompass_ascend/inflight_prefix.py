@@ -14,11 +14,16 @@ def _geometry(contract):
     if not isinstance(contract, dict) or not isinstance(contract.get("geometry"), dict):
         return None
     hit = contract["geometry"].get("hit_alignment_tokens")
-    limits = hit, contract.get("store_hbm_prefix_alignment"), contract.get("cache_transfer_granularity")
+    local = contract.get("native_hbm") is True
+    limits = (
+        (hit,)
+        if local
+        else (hit, contract.get("store_hbm_prefix_alignment"), contract.get("cache_transfer_granularity"))
+    )
     if any(type(n) is not int or n <= 0 for n in limits):
         return None
     eagle = contract.get("eagle_full_group_ids")
-    if type(contract.get("store_use_eagle")) is not bool or not isinstance(eagle, list):
+    if (not local and type(contract.get("store_use_eagle")) is not bool) or not isinstance(eagle, list):
         return None
     if any(type(g) is not int or g < 0 for g in eagle):
         return None

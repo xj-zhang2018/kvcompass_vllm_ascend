@@ -33,6 +33,7 @@ from .prefix_opportunity import sketch
 from .runtime_probe import RuntimeTimings
 from .shared_store import verified_observation
 from .store_admission import producer_hint
+from .store_confidence import routing_verified
 from .store_joint import joint_select
 
 LOG = logging.getLogger(__name__)
@@ -372,8 +373,9 @@ class InProcessRuntime:
                 self.policy.hint_deadline_ns = None
             if prefixes is not None:
                 confidence = self.policy.store_confidence
-                prefixes.reset(confidence.generation if confidence.pool_verified else None)
-                if confidence.pool_verified:
+                verified = routing_verified(decision.store["confidence"])
+                prefixes.reset(confidence.generation if verified else None)
+                if verified:
                     signature = self.policy.inflight_signature
                 self.policy.inflight_signature = ()
             if self.mode == "active":

@@ -12,7 +12,14 @@ import pytest
 @pytest.mark.parametrize("arm", ["offonly", "adaptive"])
 @pytest.mark.parametrize(
     "mode,bench_rc",
-    [("hbm", 0), ("hbm-dram", 0), ("hbm-dram-ssd", 0), ("hbm", 7), ("hbm-dram", "late_error")],
+    [
+        ("local-hbm", 0),
+        ("host-shm", 0),
+        ("host-shm-ssd", 0),
+        ("hbm-dram-ssd", 0),
+        ("local-hbm", 7),
+        ("host-shm", "late_error"),
+    ],
 )
 def test_stop_after_benchmark_only_owns_child(tmp_path, arm, mode, bench_rc):
     root = Path(__file__).resolve().parents[1]

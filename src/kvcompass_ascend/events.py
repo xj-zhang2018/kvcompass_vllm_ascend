@@ -19,7 +19,7 @@ from zmq.utils.monitor import recv_monitor_message
 
 from .index import DRAM, HBM, NONE, SSD, digest_key, new_digest, token_bytes
 from .shared_store import StoreWithdrawals
-from .store_media import allowed_media, media_scope
+from .store_media import LOCAL, allowed_media, media_scope
 
 LOG = logging.getLogger(__name__)
 END_SEQ = b"\xff" * 8
@@ -90,7 +90,11 @@ class Discovery:
         self.depth_holders: Counter[int] = Counter()
         self.on_invalidate = on_invalidate
         self.require_layout = require_layout
-        self.media_scope = media_scope() if require_layout and cfg.ssd_enabled else {}
+        self.native_hbm = require_layout and (cfg.engine_contract or {}).get("native_hbm", False)
+        self.media_scope = media_scope() if require_layout and (cfg.ssd_enabled or self.native_hbm) else {}
+        if (self.media_scope.get("store_media_mode") == LOCAL) != self.native_hbm:
+            raise ValueError("local HBM configuration receipt differs from the engine contract")
+        self.recover_ancestors = require_layout and (cfg.ssd_enabled or self.native_hbm)
         self.allowed_media = allowed_media(self.media_scope)
         self.invalidations = [Counter() for _ in range(cfg.workers)]
         self.last_invalidations = [None] * cfg.workers
@@ -197,7 +201,7 @@ class Discovery:
         """Insert a new edge. A late parent can join a branch, never close a cycle."""
         state = self.ranks[rank]
         name, parent = ident[1], node.parent
-        if self.require_layout and self.cfg.ssd_enabled and parent is not None:
+        if self.recover_ancestors and parent is not None:
             if name in state.children and not any(
                 (group, name) in state.children.get(parent, ()) for group in self.cfg.group_modes
             ):
@@ -314,7 +318,7 @@ class Discovery:
             self._propagate(rank, [ident])
             if (
                 self.require_layout
-                and not self.cfg.ssd_enabled
+                and not self.recover_ancestors
                 and state.compacted
                 and name not in state.content
             ):
@@ -428,7 +432,7 @@ class Discovery:
                 # beyond a published MTP endpoint, independently of checkpoints.
                 lookahead_cut = (
                     not published_cut
-                    and self.cfg.ssd_enabled
+                    and (self.cfg.ssd_enabled or self.native_hbm)
                     and group in getattr(state, "contract", {}).get("eagle_full_group_ids", ())
                     and (
                         depth - len(node.tokens) in self.cfg.cuts

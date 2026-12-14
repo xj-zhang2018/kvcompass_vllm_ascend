@@ -6,6 +6,7 @@ from dataclasses import replace
 from .store_admission import pressure_guard
 from .store_backlog import balance_decode
 from .store_capacity import capacity_plan
+from .store_confidence import routing_verified
 
 
 def _incremental_decode(decision, tokens, batch):
@@ -42,7 +43,7 @@ def joint_select(policy, decision, view, tokens, output_tokens, deadline_ns=None
     cfg = policy.cfg
     limits = (cfg.engine_contract or {}).get("runtime_limits") or {}
     batch = limits.get("max_num_batched_tokens")
-    if type(batch) is not int or batch <= 0 or not view or not store["confidence"]["pool_verified"]:
+    if type(batch) is not int or batch <= 0 or not view or not routing_verified(store["confidence"]):
         return
     now = time.monotonic()
     plan = capacity_plan(policy, decision, view, tokens, output_tokens, now, deadline_ns=deadline_ns)

@@ -11,12 +11,21 @@ import tempfile
 from pathlib import Path
 
 from compare_store_pair import compare, dataset_digest
-from prepare_store_media import RECEIPT, _digest
-from store_media_check import FULL, LOCAL, REDUCED, V3_DRAM_BYTES, current
+from prepare_store_media import _digest
+from store_media_check import LOCAL_CONFIG, V3_DRAM_BYTES, current, verify_business_calibration
 from store_reference import check_calibration, read_profile
-from summarize_store_trial import V3_DATASETS, dataset_spec, load, media_receipt, summarize
+from summarize_store_trial import (
+    V3_DATASETS,
+    control_name,
+    dataset_spec,
+    epoch_health,
+    load,
+    media_receipt,
+    summarize,
+)
 
 from kvcompass_ascend.config import Config
+from kvcompass_ascend.store_media import BUSINESS, FULL, LEGACY, LOCAL, REDUCED
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,7 +50,8 @@ def review(run, lines, hit, *, offonly=False):
     with (run / "summary.txt").open(encoding="utf-8") as stream:
         original = stream.readline().strip()
     exited = (run / "trial.exit").read_text().strip()
-    heading = f"【{'offonly' if offonly else 'KVCompass adaptive'} {hit} {sha} 单轮】"
+    name = control_name(media_receipt(run, offonly=True)) if offonly else "KVCompass adaptive"
+    heading = f"【{name} {hit} {sha} 单轮】"
     passed = original == heading + "数据完整" and exited == "0"
     failed = original == heading + "无效" and exited == "1"
     require(passed or failed, "原始验收和退出码不一致，保留现场")
@@ -53,6 +63,7 @@ def review(run, lines, hit, *, offonly=False):
 
 def preflight(args, receipt):
     """Check old controls against the real launch inputs before any NPU work."""
+    require(args.media not in LEGACY, "旧池内 HBM 模式仅可离线复核，不启动补测")
     require(args.ais and args.dataset, "补测需要 --ais 和 --dataset")
     require(
         all(
@@ -65,32 +76,33 @@ def preflight(args, receipt):
     except (OSError, ValueError):
         raise Rejected("补测数据集缺失或 JSONL 记录无效") from None
     require(spec == (args.hit, V3_DATASETS[args.hit][1]), "补测数据集与指定档位不符")
-    require(_digest(args.dataset) == dataset_digest(args.offonly), "补测数据集与 offonly SHA-256 不一致")
-    # The launcher explicitly selects LOCAL. Reject an unrelated shell override.
-    require(
-        Path(os.getenv("MMC_LOCAL_CONFIG_PATH", LOCAL)).resolve() == Path(LOCAL).resolve(),
-        "当前 MemCache 配置路径与 v3 启动器不一致",
-    )
+    require(_digest(args.dataset) == dataset_digest(args.offonly), "补测数据集与原对照 SHA-256 不一致")
+    if args.media != LOCAL:
+        for kind, default in (
+            ("LOCAL", LOCAL_CONFIG),
+            ("META", str(Path(LOCAL_CONFIG).with_name("mmc-meta.conf"))),
+        ):
+            launch_path = os.getenv(f"KVCOMPASS_TRIAL_MMC_{kind}") or default
+            active_path = os.getenv(f"MMC_{kind}_CONFIG_PATH") or default
+            require(
+                Path(active_path).resolve() == Path(launch_path).resolve(),
+                "当前 MemCache 配置路径与 v3 启动器不一致",
+            )
     try:
         live = current(args.media)
     except (OSError, ValueError, ImportError):
         raise Rejected("无法核对物理配置或分配介质，请检查 MemCache 环境") from None
-    require(live == receipt, "现场物理池与原纯卸载配置不一致")
+    require(live == receipt, "现场配置与原对照配置不一致")
     active = args.work / "active.json"
-    if args.media in REDUCED:
-        require((args.work / RECEIPT).is_file(), "--work 需要是该模式已有的 prepare_store_media 输出目录")
-        reference = load(args.work, RECEIPT)
-        require(
-            reference["reference_sha256"]
-            == _digest(args.offonly / "deploy.log")
-            == _digest(args.work / "bootstrap/vllm.log")
-            and reference["derived_active_sha256"] == _digest(active),
-            "同模式校准参考与原 offonly 或 active.json 不符",
-        )
+    if args.media in BUSINESS:
+        try:
+            verify_business_calibration(args.work, receipt)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Rejected("本模式标定回执、启动日志或配置不匹配") from None
     try:
         check_calibration(read_profile(args.offonly / "deploy.log"), active)
     except (OSError, ValueError, KeyError):
-        raise Rejected("active.json 或 bootstrap 执行配置与原 offonly 不匹配") from None
+        raise Rejected("active.json 或 bootstrap 执行配置与原对照不匹配") from None
     require(
         Config.load(active).fingerprint() == load(args.adaptive, "benchmark-status.json")["config_sha256"],
         "原调度臂与当前校准配置指纹不同",
@@ -119,19 +131,8 @@ def launch(args, run, output):
 
 def repair_result(run):
     """Distinguish final service readiness from losing a live view mid-run."""
-    started = False
-    resets = errors = stale = 0
     with (run / "journal.jsonl").open(encoding="utf-8") as stream:
-        for line in stream:
-            if not line.strip():
-                continue
-            event = json.loads(line)
-            if event["type"] == "dispatch":
-                started = True
-                stale += event.get("fallback_reason") == "stale_events"
-            if event["type"] == "discovery_invalidation":
-                errors += event["reason"] in ("engine_state_error", "engine_state_suspended")
-                resets += started and event["reason"] == "engine_state_bootstrap"
+        started, errors, resets, stale = epoch_health(json.loads(line) for line in stream if line.strip())
     require(started, "缺少派发记录，无法核验目录恢复")
     return errors, resets, stale
 
@@ -139,7 +140,8 @@ def repair_result(run):
 def process(args, run, output, lines):
     results = []
     for label, source in (("offonly", args.offonly), ("旧 adaptive", args.adaptive)):
-        lines.append(f"【复核 {label}】")
+        display = "native" if label == "offonly" and args.media == LOCAL else label
+        lines.append(f"【复核 {display}】")
         try:
             require(source, "未找到唯一原目录，请显式传入 --offonly 和 --adaptive")
             results.append(review(source, lines, args.hit, offonly=label == "offonly"))
@@ -149,19 +151,20 @@ def process(args, run, output, lines):
         except (OSError, ValueError, TypeError, KeyError, IndexError):
             lines.append("该臂缺少完整的原始运行记录或版本信息")
             results.append(None)
-    require(results[0], "不能复用纯卸载对照，不启动压测")
+    require(results[0], "不能复用原对照，不启动压测")
     require(results[1] is not None, "旧调度臂无法判定，不启动压测")
     receipt = media_receipt(args.offonly, offonly=True)
-    require(
-        receipt
-        and receipt["mode"] == args.media
-        and receipt["dram_bytes"] == (0 if args.media == "hbm" else V3_DRAM_BYTES)
-        and (receipt["hbm_bytes"] == 0 if args.media == FULL else receipt["hbm_bytes"] > 0)
-        and receipt["media"] == int(args.media == FULL)
-        and receipt["storage"] is (args.media == FULL)
-        and receipt["protocol"] == "device_rdma",
-        "纯卸载回执与指定模式不匹配，凡使用 DRAM 须为 16 GiB",
-    )
+    require(receipt and receipt["mode"] == args.media, "对照回执与指定模式不匹配")
+    # The two business modes have exact physical layouts verified in media_receipt().
+    if args.media not in BUSINESS:
+        require(
+            receipt["dram_bytes"] == (0 if args.media == "hbm" else V3_DRAM_BYTES)
+            and (receipt["hbm_bytes"] == 0 if args.media == FULL else receipt["hbm_bytes"] > 0)
+            and receipt["media"] == int(args.media == FULL)
+            and receipt["storage"] is (args.media == FULL)
+            and receipt["protocol"] == "device_rdma",
+            "纯卸载回执与指定模式不匹配，凡使用 DRAM 须为 16 GiB",
+        )
     require(media_receipt(args.adaptive) == dict(receipt, arm="adaptive"), "原两臂物理配置不一致")
     digest = dataset_digest(args.offonly)
     require(digest and digest == dataset_digest(args.adaptive), "原两臂数据集摘要缺失或不一致")
@@ -177,7 +180,7 @@ def process(args, run, output, lines):
             launch(args, run, output)
         else:
             lines.append("已存在补测现场，只复核，不重复拉起。")
-        lines.append("【补测 adaptive，跨次复用原 offonly，非同期对照】")
+        lines.append(f"【补测 adaptive，跨次复用原 {control_name(receipt)}，非同期对照】")
         require((run / "launcher.exit").is_file(), "补测尚未结束或曾被中断，请保留现场")
         require(
             (run / "commit.txt").is_file() and (run / "trial.exit").is_file(),
@@ -271,7 +274,7 @@ def main():
             # Keep verdicts and failures intact. Elide repetitive performance
             # details from the two original arms and supplemental breakdowns.
             for section in lines:
-                if section.startswith(("【KVCompass adaptive ", "【offonly ")):
+                if section.startswith(("【KVCompass adaptive ", "【offonly ", "【native ")):
                     for line in section.splitlines():
                         if line.startswith(
                             (

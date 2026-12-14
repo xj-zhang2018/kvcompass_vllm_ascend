@@ -15,7 +15,8 @@ class _Receive:
 class StoreProgress:
     """Only the scheduler thread owns this state. Published samples contain values, never requests."""
 
-    def __init__(self):
+    def __init__(self, *, native_hbm=False):
+        self.native_hbm = native_hbm
         self.receives = {}
         self.decoding = set()
         self.previous_step = set()
@@ -72,7 +73,8 @@ class StoreProgress:
             self._observe_step(completed_step, now)
         rows, preempted, decoding = [], [], set()
         remaining_total = decode_context = loading_count = loading_tokens = 0
-        received = scheduler.finished_recving_kv_req_ids
+        # Connector-free schedulers have no pending receives or connector bookkeeping.
+        received = () if self.native_hbm else scheduler.finished_recving_kv_req_ids
         failed = getattr(scheduler, "failed_recving_kv_req_ids", ())
         requests = scheduler.requests
         for rid in self.receives.keys() - requests.keys():

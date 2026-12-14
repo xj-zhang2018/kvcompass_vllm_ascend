@@ -3,6 +3,8 @@
 import asyncio
 import copy
 import json
+import os
+import sys
 import time
 
 import pytest
@@ -32,11 +34,28 @@ async def test_eager_registration_needs_no_inference(cfg, tmp_path):
     assert made == [client] and client.reqs_in_flight == {}
 
 
-def test_readiness_refuses_wrong_config_mode_stale_disabled_or_wrong_native(cfg, tmp_path):
+@pytest.fixture
+def readiness_proc(tmp_path, monkeypatch):
+    """Use the real Linux process on deployment hosts, a procfs sample on macOS."""
+    if sys.platform == "darwin":
+        from kvcompass_ascend import readiness
+
+        proc = tmp_path / "proc"
+        pid = str(os.getpid())
+        (proc / pid).mkdir(parents=True)
+        (proc / "stat").write_text(f"btime {int(time.time()) - 100}\n")
+        (proc / pid / "stat").write_text(f"{pid} (python) S " + "0 " * 18 + "1\n")
+        monkeypatch.setattr(readiness, "Path", lambda path: proc / path.removeprefix("/proc/"))
+
+
+def test_readiness_refuses_wrong_config_mode_stale_disabled_or_wrong_native(cfg, tmp_path, readiness_proc):
     client, state = active(cfg, tmp_path)
     state.attach_client(client)
     status = state.snapshot()
     assert assess(status, expected_config=cfg)["passed"]
+    if os.name == "posix":
+        assert not assess(dict(status, pid=-1), expected_config=cfg)["passed"]
+        assert not assess(dict(status, started_at=0), expected_config=cfg)["passed"]
     for field, value in (
         ("updated_at", time.time() - 60),
         ("effective_active", False),
@@ -54,7 +73,7 @@ def test_readiness_refuses_wrong_config_mode_stale_disabled_or_wrong_native(cfg,
     assert not assess(status, expected_config=native)["passed"]
 
 
-def test_offload_readiness_requires_matching_engine_state_scope(cfg, tmp_path):
+def test_offload_readiness_requires_matching_engine_state_scope(cfg, tmp_path, readiness_proc):
     client, state = active(cfg, tmp_path)
     state.attach_client(client)
     status = state.snapshot()

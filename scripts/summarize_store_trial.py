@@ -15,7 +15,16 @@ from store_media_check import MANIFEST, verify_logs
 from store_reference import read_profile
 from store_transport import scan_transport
 
-from kvcompass_ascend.store_media import FULL, REDUCED, receipt_digest
+from kvcompass_ascend.store_media import (
+    BUSINESS,
+    FULL,
+    LOCAL,
+    REDUCED,
+    SHM,
+    SHM_FULL,
+    receipt_digest,
+    validate_business_fields,
+)
 
 # Fixture sizes are the v3 experiment protocol; never derive routing from dataset names.
 V3_DATASETS = {
@@ -56,12 +65,16 @@ _COUNTERS = {
 }
 
 
-def snapshot(path):
+_EXTERNAL_QUERIES = "external_prefix_cache_queries_total"
+
+
+def snapshot(path, *, local_only=False):
     values = {}
+    counters = _COUNTERS | {_EXTERNAL_QUERIES} if local_only else _COUNTERS
     for family in text_string_to_metric_families(path.read_text(encoding="utf-8")):
         for sample in family.samples:
             name = sample.name.removeprefix("vllm:")
-            if not sample.name.startswith("vllm:") or name not in _COUNTERS:
+            if not sample.name.startswith("vllm:") or name not in counters:
                 continue
             key = name, tuple(sorted(sample.labels.items()))
             if key in values or not float(sample.value).is_integer() or sample.value < 0:
@@ -70,8 +83,10 @@ def snapshot(path):
     return values
 
 
-def server(run, workers, expected, tokens, lines, issues):
-    before, after = (snapshot(run / f"metrics.{phase}.prom") for phase in ("before", "after"))
+def server(run, workers, expected, tokens, lines, issues, *, local_only=False):
+    before, after = (
+        snapshot(run / f"metrics.{phase}.prom", local_only=local_only) for phase in ("before", "after")
+    )
     if before.keys() != after.keys():
         raise ValueError("counter set changed")
     values = Counter()
@@ -92,16 +107,14 @@ def server(run, workers, expected, tokens, lines, issues):
     generated = total("generation_tokens_total")
     length, errors, aborts = total("length"), total("error"), total("abort")
     preemptions = total("num_preemptions_total")
+    allowed = _COUNTERS | {"length"}
+    if local_only:
+        allowed.add(_EXTERNAL_QUERIES)
     lines.append(
         f"含预热　定长完成 {length}/{expected}，输出 {generated}/{expected * tokens}，"
         f"error {errors}，abort {aborts}，抢占 {preemptions}"
     )
-    if (
-        errors
-        or aborts
-        or length != expected
-        or any(v for (k, _), v in values.items() if k not in _COUNTERS | {"length"})
-    ):
+    if errors or aborts or length != expected or any(v for (k, _), v in values.items() if k not in allowed):
         issues.append("服务端存在异常结束或请求数不符")
     if generated != expected * tokens or any(
         values["generation_tokens_total", r] != tokens * values["length", r] for r in range(workers)
@@ -110,8 +123,28 @@ def server(run, workers, expected, tokens, lines, issues):
 
     prompt = total("prefix_cache_queries_total")
     local = total("prefix_cache_hits_total")
-    external = total("external_prefix_cache_hits_total")
+    # Native 0.30 normally publishes both series even without a connector.
+    # Treat a wholly absent family as unreported, never as an observed zero.
+    # The native execution proof, per-request audit and local accounting
+    # remain mandatory, including the warmup.
+    key = "external_prefix_cache_hits_total"
     computed = total("request_prefill_kv_computed_tokens_sum")
+    if local_only:
+        reported = {name for name, _ in values}
+        hits = total(key) if key in reported else None
+        queries = total(_EXTERNAL_QUERIES) if _EXTERNAL_QUERIES in reported else None
+        if hits or queries:
+            issues.append("仅本地 HBM 模式出现外池命中或查询")
+        if not prompt or prompt != local + computed:
+            issues.append("服务端本地命中与重算计数不相符")
+        if prompt:
+            lines.append(
+                f"含预热　输入 {prompt}，本地 HBM {local / prompt:.2%}，重算 {computed}，"
+                f"外池查询/命中 {queries if queries is not None else '未上报'}/"
+                f"{hits if hits is not None else '未上报'}"
+            )
+        return
+    external = total(key)
     if not prompt or prompt != local + external + computed:
         issues.append("服务端命中与重算计数不相符")
     if prompt:
@@ -119,6 +152,23 @@ def server(run, workers, expected, tokens, lines, issues):
             f"含预热　输入 {prompt}，HBM {local / prompt:.2%}，外池 {external / prompt:.2%}，"
             f"合计 {(local + external) / prompt:.2%}，重算 {computed}"
         )
+
+
+def pool_reads(run, mode, lines, issues):
+    """MetaService counts storage hits, not tokens or routing predictions."""
+    counts = []
+    for phase in ("before", "after"):
+        samples = json.loads((run / f"pool.{phase}.json").read_text())
+        values = [samples[name] for name in ("get_hit_dram", "get_hit_ssd", "rewarm", "rewarm_fail")]
+        if not all(is_count(v) for v in values):
+            raise ValueError("invalid MemCache counters")
+        counts.append(values)
+    dram, ssd, warm, failed = delta = [end - start for start, end in zip(*counts)]
+    lines.append(f"MemCache 计数增量　DRAM/SSD 命中 {dram}/{ssd}，回温/失败 {warm}/{failed}")
+    if min(delta) < 0 or failed or (mode == SHM and (ssd or warm)):
+        issues.append("MemCache 计数回退、回温失败或两级模式出现 SSD 活动")
+    if mode == SHM_FULL and ssd == 0:
+        lines.append("压测窗口无 SSD 命中，不能据此判断 SSD 对业务收益的贡献")
 
 
 def client(run, expected, tokens, lines, issues):
@@ -183,7 +233,28 @@ def media_receipt(run, *, offonly=False):
         or receipt.get("config_sha256") != receipt_digest(fields)
     ):
         raise ValueError("invalid store media receipt")
+    if receipt["mode"] in BUSINESS:
+        validate_business_fields(receipt)
     return receipt
+
+
+def control_name(receipt):
+    """The --offonly CLI denotes the non-routing arm, including connector-free vLLM."""
+    return "native" if receipt and receipt["mode"] == LOCAL else "offonly"
+
+
+def epoch_health(rows):
+    """Count invalidations even if readiness recovered before the final snapshot."""
+    started = False
+    resets = errors = stale = 0
+    for event in rows:
+        if event["type"] == "dispatch":
+            started = True
+            stale += event.get("fallback_reason") == "stale_events"
+        if event["type"] == "discovery_invalidation":
+            errors += event["reason"] in ("engine_state_error", "engine_state_suspended")
+            resets += started and event["reason"] == "engine_state_bootstrap"
+    return started, errors, resets, stale
 
 
 def check_media(receipt, rows, status, report, business, workers, lines, issues):
@@ -200,7 +271,12 @@ def check_media(receipt, rows, status, report, business, workers, lines, issues)
     if report["engine_state"]["errors_by_rank"] or report["routing"]["fallback_reasons"].get("stale_events"):
         issues.append("补测发生状态异常或 stale_events 回退")
 
-    enabled = 1 if mode == "hbm" else 2
+    if mode in BUSINESS:
+        started, errors, resets, stale = epoch_health(rows)
+        lines.append(f"目录复核　异常/派发后重建/stale_events {errors}/{resets}/{stale}")
+        if not started or errors or resets or stale:
+            issues.append("目录全程复核未通过")
+    enabled = {LOCAL: 1, "hbm": 1, "hbm-dram": 2, SHM: 2, SHM_FULL: 3}[mode]
 
     def feedback_ok(data):
         counts = data.get("feedback_by_tier")
@@ -212,6 +288,12 @@ def check_media(receipt, rows, status, report, business, workers, lines, issues)
         )
 
     bad_feedback = not feedback_ok(status["store_load"])
+    if mode in BUSINESS:
+        confidence = status.get("store_confidence") or {}
+        if (enabled < 3 and confidence.get("samples_ssd")) or (
+            enabled < 2 and confidence.get("samples_dram")
+        ):
+            issues.append("禁用介质出现回载置信度样本")
     selected_totals = [0, 0, 0]
     audited = 0
     for dispatch in business:
@@ -236,6 +318,20 @@ def check_media(receipt, rows, status, report, business, workers, lines, issues)
             issues.append("补测候选分层预测缺失、无效或包含禁用层")
             break
         bad_feedback |= not feedback_ok(store)
+        if mode in BUSINESS and any(
+            any(pending[enabled - 1 :]) for pending in store.get("pending_tier_tokens", [])
+        ):
+            issues.append("禁用介质出现待回载 token")
+            break
+        if mode == LOCAL:
+            if any(source is not None for source in store.get("external_sources", [])):
+                issues.append("仅本地 HBM 模式出现跨 DP 外池来源")
+                break
+            if any(decision.get("reload_ms") or ()) or any(
+                any(store.get(k) or ()) for k in ("static_reload_ms", "pending_reload_ms")
+            ):
+                issues.append("仅本地 HBM 模式出现外池回载代价")
+                break
         audited += 1
         for i, count in enumerate(tiers[dispatch["dispatch_rank"]]):
             selected_totals[i] += count
@@ -249,17 +345,28 @@ def check_media(receipt, rows, status, report, business, workers, lines, issues)
         sum(stats.get("readable_samples_" + label, 0) for stats in refreshes)
         for label in ("store_hbm", "cpu", "ssd")
     ]
-    if any(samples[enabled:]):
+    if mode == LOCAL:
+        if any(samples):
+            issues.append("本地 HBM 模式出现外池可读副本")
+        lines.append(
+            f"存储模式 {mode}，业务预测覆盖 {audited}/{len(business)}，"
+            f"实际落点预测本地 HBM token {selected_totals[0]}"
+        )
+        return
+    if any(samples[enabled:]) or (mode in (SHM, SHM_FULL) and samples[0]):
         issues.append("池目录出现禁用层的可读副本")
     lines.append(
         f"池内可读键采样 HBM/DRAM/SSD {samples}（含跨轮询重复，非命中数）"
         + ("" if any(samples) else "，未观测到可读副本，需核实池写入与淘汰")
     )
-    # Actual external completions do not identify the medium and may include pool HBM.
+    # In a mixed pool the connector reports the external suffix as a single total.
+    label = {
+        SHM: "实际外池命中对应共享 DRAM",
+        SHM_FULL: "实际外池命中为 DRAM 和 SSD 合计，预测不能证明实际从 SSD 回载",
+    }.get(mode, "实际外池命中按连接器合计，可能含池内 HBM")
     lines.append(
         f"存储模式 {mode}，业务预测覆盖 {audited}/{len(business)}，"
-        f"实际落点预测 token 本地 HBM/DRAM/SSD {selected_totals}，"
-        "实际外池命中按连接器合计，可能含池内 HBM"
+        f"实际落点预测 token 本地 HBM/DRAM/SSD {selected_totals}，{label}"
     )
 
 
@@ -636,6 +743,7 @@ def admission_lines(business, finished, fallbacks):
 
 
 def routing(run, window, expected, tokens, concurrency, workers, lines, issues, *, receipt=None):
+    mode = receipt["mode"] if receipt else FULL
     status = load(run, "status.json")
     with (run / "journal.jsonl").open(encoding="utf-8") as stream:
         rows = [json.loads(line) for line in stream if line.strip()]
@@ -680,7 +788,11 @@ def routing(run, window, expected, tokens, concurrency, workers, lines, issues, 
             if key in readiness.get("disabled_reasons", []) or readiness.get("checks", {}).get(key) is False
         ]
         issues.append("服务未就绪（" + ("、".join(failed) or "未记录已知原因") + "）")
-    if status["shared_store_verified"] is not True:
+    if mode == LOCAL:
+        disabled = ("shared_store_verified", "engine_state_offload", "ssd_enabled")
+        if any(status.get(k) is not False for k in disabled):
+            issues.append("仅本地 HBM 模式未确认关闭外池")
+    elif status["shared_store_verified"] is not True:
         issues.append("共享池验证失败（shared_store_verified 未通过）")
     lines.extend(state_lines(run, status, rows, workers))
     # No service probes or pinned traffic in this protocol. Audit the entire epoch again.
@@ -700,6 +812,8 @@ def routing(run, window, expected, tokens, concurrency, workers, lines, issues, 
         "routing",
         "actual",
     )
+    if mode in BUSINESS:
+        keys += ("store_media_mode",)
     if not report["integrity"]["passed"] or any(report[k] != saved[k] for k in keys):
         issues.append("原始审计未通过或与复算不符")
     warmup = set(report["excluded_aisbench_warmup_ids"])
@@ -742,10 +856,13 @@ def routing(run, window, expected, tokens, concurrency, workers, lines, issues, 
                 counters["first_missed"] += 1
     act = report["actual"]
     h, e = act["local_hit_fraction"], act["external_hit_fraction"]
-    lines.append(
-        f"业务命中　HBM {h:.2%}，外池 {e:.2%}，合计 {h + e:.2%}，"
-        f"外池零预测后命中 {report['prediction']['external']['false_negative_requests']}"
-    )
+    if mode == LOCAL:
+        lines.append(f"业务命中　本地 HBM {h:.2%}，外池关闭")
+    else:
+        lines.append(
+            f"业务命中　HBM {h:.2%}，外池 {e:.2%}，合计 {h + e:.2%}，"
+            f"外池零预测后命中 {report['prediction']['external']['false_negative_requests']}"
+        )
     lines.append(
         f"主动/原生 {active['modes'].get('active', 0)}/{active['modes'].get('native', 0)}，"
         f"改派 {active['active_changed_native_rank']}/{active['native_preview_comparisons']}，"
@@ -754,20 +871,24 @@ def routing(run, window, expected, tokens, concurrency, workers, lines, issues, 
     )
     if report["integrity"]["passed"]:
         lines.extend(dispatch_lines(business, finished, workers, report))
-    lines.append(
-        f"跨 DP 机会/选中且回载 {coverage['cross_rank_opportunities']}/"
-        f"{coverage['cross_rank_selected_with_external_hit']}，调价 {coverage['adjusted_reload_prices']}，"
-        f"DRAM/SSD 累计反馈 {report['store_load']['feedback_by_tier']}"
-    )
+    if mode != LOCAL:
+        lines.append(
+            f"跨 DP 机会/选中且回载 {coverage['cross_rank_opportunities']}/"
+            f"{coverage['cross_rank_selected_with_external_hit']}，"
+            f"调价 {coverage['adjusted_reload_prices']}，"
+            f"DRAM/SSD 累计反馈 {report['store_load']['feedback_by_tier']}"
+        )
+        if mode == SHM_FULL and not report["store_load"]["feedback_by_tier"][1]:
+            lines.append("本轮 SSD 回载调价反馈为零，不能单独归因 SSD 收益")
     batch = min(concurrency, len(business))
     if batch:
-        lines.append(
-            f"前 {batch} 条派发到首字均值 {counters['first_ns'] / batch / 1e6:.1f} ms，"
-            f"外池零预测后命中 {counters['first_missed']}"
-        )
+        timing = f"前 {batch} 条派发到首字均值 {counters['first_ns'] / batch / 1e6:.1f} ms"
+        if mode != LOCAL:
+            timing += f"，外池零预测后命中 {counters['first_missed']}"
+        lines.append(timing)
     lines.extend(timing_lines(business, status, report))
     lines.extend(admission_lines(business, finished, fallbacks))
-    if confidence := status.get("store_confidence"):
+    if mode != LOCAL and (confidence := status.get("store_confidence")):
         lines.append(
             f"HBM 置信度 {[round(x, 3) for x in confidence['hbm']]}，"
             f"DRAM/SSD {confidence['dram']:.3f}/{confidence['ssd']:.3f}，"
@@ -779,6 +900,7 @@ def summarize(
     run, expected, tokens, *, offonly=False, commit="", expected_concurrency=None, dataset_label=None
 ):
     lines, issues = [], []
+    receipt = None
     if dataset_label and V3_DATASETS[dataset_label][1] != expected:
         issues.append("请求数与 v3 档位不符")
     stage = "启动日志及执行回执"
@@ -793,26 +915,42 @@ def summarize(
         if receipt:
             stage = "存储池实际分配或服务执行凭证"
             verify_logs(run, receipt, offonly=offonly)
-            lines.append(
-                f"MemCache 实际分配 HBM/DRAM {receipt['hbm_bytes'] / 2**30:g}/"
-                f"{receipt['dram_bytes'] / 2**30:g} GiB，batch_alloc.media={receipt['media']}，"
-                f"storage.enabled={str(receipt['storage']).lower()}"
-            )
-            if offonly:
-                lines.append(f"纯卸载存储模式 {receipt['mode']}，物理分配与执行凭证已核对")
+            if receipt["mode"] == LOCAL:
+                lines.append("仅 vLLM 本地 HBM，已核对无外池 connector 和执行凭证")
+            else:
+                lines.append(
+                    f"MemCache 实际分配 HBM/DRAM {receipt['hbm_bytes'] / 2**30:g}/"
+                    f"{receipt['dram_bytes'] / 2**30:g} GiB，batch_alloc.media={receipt['media']}，"
+                    f"storage.enabled={str(receipt['storage']).lower()}"
+                )
+                if receipt["mode"] in (SHM, SHM_FULL):
+                    stage = "压测前后 MemCache 计数"
+                    pool_reads(run, receipt["mode"], lines, issues)
+                    media = "仅 DRAM" if receipt["mode"] == SHM else "DRAM + SSD"
+                    lines.append(f"协议 host_shm，池内{media}，batch_alloc.media 为部署指纹")
+                if offonly:
+                    lines.append(f"纯卸载存储模式 {receipt['mode']}，物理分配与执行凭证已核对")
         stage = "AISBench 日志及结果行"
         window, concurrency = client(run, expected, tokens, lines, issues)
         if expected_concurrency is not None and concurrency != expected_concurrency:
             issues.append("实际并发与实验配置不符")
         stage = "服务端指标及计数器连续性"
-        server(run, workers, expected + window["warmup_count"], tokens, lines, issues)
+        server(
+            run,
+            workers,
+            expected + window["warmup_count"],
+            tokens,
+            lines,
+            issues,
+            local_only=bool(receipt and receipt["mode"] == LOCAL),
+        )
         if not offonly:
             stage = "调度状态、原始请求日志及审计"
             routing(run, window, expected, tokens, concurrency, workers, lines, issues, receipt=receipt)
     except (OSError, ValueError, OverflowError, KeyError, TypeError, IndexError, AttributeError, csv.Error):
         # Only bounded, non-sensitive diagnostics are pasted back to the developer.
         issues.append(f"{stage}缺失或异常")
-    name = "offonly" if offonly else "KVCompass adaptive"
+    name = control_name(receipt) if offonly else "KVCompass adaptive"
     if dataset_label:
         name += " " + dataset_label
     verdict = "无效" if issues else "数据完整"

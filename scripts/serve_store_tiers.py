@@ -7,7 +7,17 @@ from pathlib import Path
 
 from kvcompass_ascend.config import Config
 from kvcompass_ascend.store_load import STORE_MODES
-from kvcompass_ascend.store_media import DIGEST_ENV, FULL, MODE_ENV, REDUCED
+from kvcompass_ascend.store_media import (
+    BUSINESS,
+    DIGEST_ENV,
+    FULL,
+    LEGACY,
+    LOCAL,
+    MODE_ENV,
+    REDUCED,
+    SHM,
+    SHM_FULL,
+)
 
 
 def launch(phase, path, run, *, media=None, offonly=False):
@@ -15,13 +25,23 @@ def launch(phase, path, run, *, media=None, offonly=False):
     # An inherited experiment must never change a regular three-tier launch.
     env.pop(MODE_ENV, None)
     env.pop(DIGEST_ENV, None)
-    if (media or offonly) and (phase != "active" or media not in (*REDUCED, FULL)):
+    local = media == LOCAL
+    if (media or offonly) and (
+        media not in (*REDUCED, FULL)
+        or (phase != "active" and (offonly or media not in BUSINESS or (local and phase != "bootstrap")))
+    ):
         raise ValueError("select a verified physical mode for active trials only")
     cfg = Config.load(path) if path else Config()
     if phase != "bootstrap":
-        if not path or not cfg.affinity_enabled or not cfg.engine_state_offload:
+        for name in BUSINESS:
+            if (media == name) != cfg.namespace.startswith(f"{cfg.served_model}:{name}:"):
+                raise ValueError("business configuration and selected media differ")
+        if not path or not cfg.affinity_enabled or cfg.engine_state_offload == local:
             raise ValueError("supply the configuration from the current model's offload calibration")
-        if cfg.ssd_enabled != (phase == "active") or cfg.upstream.rstrip("/") != "http://127.0.0.1:8811":
+        if (
+            cfg.ssd_enabled != (phase == "active" and not local)
+            or cfg.upstream.rstrip("/") != "http://127.0.0.1:8811"
+        ):
             raise ValueError("phase, storage tier flags and inference URL must match the configuration")
         if cfg.engine_contract is None:
             raise ValueError("use the configuration bound to the observed EngineCore layouts")
@@ -34,13 +54,17 @@ def launch(phase, path, run, *, media=None, offonly=False):
     model = Path(os.path.abspath(env["MODEL_PATH"]))
     if not model.is_dir():
         raise ValueError(f"model directory not found: {model}")
-    for name in ("MMC_LOCAL_CONFIG_PATH", "MMC_META_CONFIG_PATH"):
-        env[name] = str(Path(env[name]).resolve(strict=True))
-    transfer = json.loads(env.get("KV_TRANSFER_CONFIG") or "{}")
-    transfer.update(kv_connector="AscendStoreConnector", kv_role="kv_both")
-    extra = transfer.setdefault("kv_connector_extra_config", {})
-    extra.update(backend="memcache", load_async=True, use_layerwise=False)
-    extra.setdefault("lookup_rpc_port", "0")
+    if local:
+        for key in ("MMC_LOCAL_CONFIG_PATH", "MMC_META_CONFIG_PATH", "KV_TRANSFER_CONFIG"):
+            env.pop(key, None)
+    else:
+        for name in ("MMC_LOCAL_CONFIG_PATH", "MMC_META_CONFIG_PATH"):
+            env[name] = str(Path(env[name]).resolve(strict=True))
+        transfer = json.loads(env.get("KV_TRANSFER_CONFIG") or "{}")
+        transfer.update(kv_connector="AscendStoreConnector", kv_role="kv_both")
+        extra = transfer.setdefault("kv_connector_extra_config", {})
+        extra.update(backend="memcache", load_async=True, use_layerwise=False)
+        extra.setdefault("lookup_rpc_port", "0")
     mode = "off" if phase == "bootstrap" else "active"
     routing = env.get("KVCOMPASS_STORE_ROUTING", "adaptive") if phase == "active" else "baseline"
     if routing not in STORE_MODES:
@@ -80,14 +104,27 @@ def launch(phase, path, run, *, media=None, offonly=False):
         KVCOMPASS_ACTIVE_DISABLE_FILE=str(run / "active.disable"),
         KVCOMPASS_RECOVERY_REQUEST_FILE=str(run / "recovery"),
         VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES="0",
-        KV_TRANSFER_CONFIG=json.dumps(transfer),
         KVCOMPASS_KV_EVENTS_CONFIG=json.dumps(dict(enable_kv_cache_events=False, publisher="null")),
     )
+    if local:
+        env.update(
+            KVCOMPASS_ENGINE_STATE_OFFLOAD="0", KVCOMPASS_SSD_ENABLED="0", KVCOMPASS_CALIBRATION_KEYS="0"
+        )
+    else:
+        env["KV_TRANSFER_CONFIG"] = json.dumps(transfer)
     if media:
-        from store_media_check import MANIFEST, current
+        from store_media_check import MANIFEST, current, verify_business_calibration
+
+        if phase != "active":
+            with (run / MANIFEST).open("x") as output:
+                json.dump(dict(current(media), arm=phase), output)
+        elif media in BUSINESS:
+            verify_business_calibration(run.parent, current(media))
 
         receipt = json.loads((run / MANIFEST).read_text())
-        if receipt != dict(current(media), arm="offonly" if offonly else "adaptive"):
+        if receipt != dict(
+            current(media), arm=("offonly" if offonly else "adaptive") if phase == "active" else phase
+        ):
             raise ValueError("store media preflight receipt changed")
         if offonly:
             # Same connector, same graph and MTP settings. No KVCompass
@@ -101,7 +138,7 @@ def launch(phase, path, run, *, media=None, offonly=False):
                 KVCOMPASS_ENGINE_STATE_ENABLED="0",
             )
             return env
-        if routing != "adaptive":
+        if phase == "active" and routing != "adaptive":
             raise ValueError("explicit media trials require adaptive routing")
         if media in REDUCED:
             env[MODE_ENV] = media
@@ -123,21 +160,36 @@ def main():
     parser.add_argument("--offonly", action="store_true")
     parser.add_argument("--run", required=True)
     args, extra = parser.parse_known_args()
+    if args.media in LEGACY:
+        parser.error("legacy pool HBM modes are offline-only; use local-hbm or host-shm")
     if extra and extra[0] != "--":
         parser.error("pass additional vllm arguments after --")
     if args.phase == "bootstrap" and args.config:
         parser.error("bootstrap discovers the layout without a router config")
     reference = os.getenv("KVCOMPASS_STORE_REFERENCE_LOG")
-    if reference:
+    business = (
+        args.phase != "active" and args.media in BUSINESS and os.getenv("KVCOMPASS_BUSINESS_ARGS") == "1"
+    )
+    if reference or business:
         from store_reference import RECEIPT, check_calibration, configure, read_profile
 
         if extra[1:]:
             parser.error("do not override vLLM parameters when matching a reference log")
-        profile = read_profile(reference)
+        profile = read_profile(reference) if reference else {}
+        if args.phase != "active" and args.media in BUSINESS:
+            from store_reference import calibration_profile
+
+            profile = calibration_profile(profile, args.media)
+        if args.media in (SHM, SHM_FULL) and args.phase == "measure":
+            from store_reference import compare
+
+            observed = read_profile(Path(args.config).parent / "bootstrap/vllm.log")
+            compare(dict(profile, pool_blocks=observed["pool_blocks"]), observed)
+            profile = observed
         if args.config:
             check_calibration(profile, args.config)
         extra = ["--", *configure(profile, os.environ)]
-    if (args.media or args.offonly) and not reference:
+    if (args.media or args.offonly) and not (reference or business):
         parser.error("explicit media trials require a verified v3 execution reference")
     env = launch(args.phase, args.config, args.run, media=args.media, offonly=args.offonly)
     if reference:

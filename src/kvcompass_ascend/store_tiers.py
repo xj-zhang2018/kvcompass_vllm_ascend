@@ -17,7 +17,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .store_media import allowed_media, media_scope
+from .store_media import LEGACY, allowed_media, media_scope
 
 LOG = logging.getLogger(__name__)
 READABLE = 1  # MemCache v1.3.x mmc_blob_state.h. ALLOCATED=0, REMOVING=2.
@@ -271,7 +271,9 @@ class StoreTierObserver:
             # Count readable keys per medium per scan, including remote HBM.
             # A dirty pool invalidates the whole scan before publishing any events.
             observed = Counter(m for key in all_keys for m in checked[key])
-            permitted = (allowed_media(self.media_scope) - {"GPU"}) | {"STORE_HBM"}
+            permitted = allowed_media(self.media_scope) - {"GPU"}
+            if self.media_scope["store_media_mode"] in LEGACY:
+                permitted |= {"STORE_HBM"}
             if set(observed) - permitted:
                 raise ValueError("MemCache reports readable media outside the selected pool mode")
             attempt["observed"] = observed

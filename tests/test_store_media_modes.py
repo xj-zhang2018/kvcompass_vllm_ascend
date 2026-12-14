@@ -11,7 +11,7 @@ from test_store_reference import make_log
 
 from kvcompass_ascend.engine_state import EngineRegistry, LayoutContractMismatch
 from kvcompass_ascend.engine_subscriber import EngineStateSubscriber, add_descriptor
-from kvcompass_ascend.store_media import DIGEST_ENV, FULL, MODE_ENV, REDUCED, media_scope, pool_config
+from kvcompass_ascend.store_media import DIGEST_ENV, FULL, LEGACY, MODE_ENV, media_scope, pool_config
 from kvcompass_ascend.store_tiers import StoreTierObserver
 
 
@@ -30,20 +30,20 @@ def configure(monkeypatch, tmp_path, mode, dram=None):
         f"ock.mmc.local_service.storage.enabled = {str(mode == FULL).lower()}\n"
     )
     monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(path))
-    if mode in REDUCED:
+    if mode in LEGACY:
         monkeypatch.setenv(MODE_ENV, mode)
         monkeypatch.setenv(DIGEST_ENV, pool_config(path, mode)["config_sha256"])
     return path
 
 
-@pytest.mark.parametrize("mode", [*REDUCED, FULL])
+@pytest.mark.parametrize("mode", [*LEGACY, FULL])
 def test_validate_physical_configuration(tmp_path, monkeypatch, mode):
     path = configure(monkeypatch, tmp_path, mode)
     data = pool_config(path, mode)
     assert data["media"] == int(mode == FULL)
     assert data["hbm_bytes"] == (0 if mode == FULL else 1 << 30)
     original = path.read_text()
-    for other in (*REDUCED, FULL):
+    for other in (*LEGACY, FULL):
         if other != mode:
             with pytest.raises(ValueError):
                 pool_config(path, other)
@@ -69,7 +69,7 @@ def test_hbm_dram_capacity_is_not_assumed(tmp_path, monkeypatch):
         media_scope()
 
 
-@pytest.mark.parametrize("mode", [*REDUCED, FULL])
+@pytest.mark.parametrize("mode", [*LEGACY, FULL])
 def test_local_affinity_and_queue_remain_active(cfg, tmp_path, monkeypatch, mode):
     configure(monkeypatch, tmp_path, mode)
     state = runtime(cfg, tmp_path)
@@ -102,7 +102,7 @@ def test_wrong_tier_never_accepted_from_snapshot_or_stream(cfg, tmp_path, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [*REDUCED, FULL])
+@pytest.mark.parametrize("mode", [*LEGACY, FULL])
 async def test_checkpoint_multishard_restore_and_withdrawal(cfg, tmp_path, monkeypatch, mode):
     from test_shared_store import tier_layout
 
@@ -128,7 +128,7 @@ async def test_checkpoint_multishard_restore_and_withdrawal(cfg, tmp_path, monke
     registry.tier_observer = observer
     registry.ingest([block(0, "GPU"), block(0, "GPU", group=1)])
     observer.refresh()
-    if mode in REDUCED:
+    if mode in LEGACY:
         assert observer.stats()["readable_samples_store_hbm"] == 2
         assert observer.stats()["readable_samples_cpu"] == 0
     else:
@@ -197,7 +197,7 @@ def backend(tmp_path, monkeypatch, tools, medium):
     return path
 
 
-@pytest.mark.parametrize("mode", [*REDUCED, FULL])
+@pytest.mark.parametrize("mode", [*LEGACY, FULL])
 @pytest.mark.parametrize("offonly", [True, False])
 def test_trial_launch_verify_and_config_drift(cfg, tools, tmp_path, monkeypatch, mode, offonly):
     from serve_store_tiers import launch
@@ -213,7 +213,7 @@ def test_trial_launch_verify_and_config_drift(cfg, tools, tmp_path, monkeypatch,
     monkeypatch.setenv("MMC_META_CONFIG_PATH", str(active))
     info = tools.prepare(run, mode, offonly)
     env = launch("active", active, run, media=mode, offonly=offonly)
-    assert (env.get(MODE_ENV) == mode) == (not offonly and mode in REDUCED)
+    assert (env.get(MODE_ENV) == mode) == (not offonly and mode in LEGACY)
     assert env["KVCOMPASS_INPROCESS_MODE"] == ("off" if offonly else "active")
     assert env["KVCOMPASS_OBSERVE_EVENTS"] == ("0" if offonly else "1")
     assert json.loads(env["KV_TRANSFER_CONFIG"])["kv_connector"] == "AscendStoreConnector"
