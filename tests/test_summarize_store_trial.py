@@ -470,3 +470,37 @@ def test_partial_hit_does_not_validate_a_deeper_forecast(trial):
     hint.update(stage="predicted", predicted_tokens=40, progress_tokens=0)
     text = "\n".join(trial.admission_lines([d], {d["request_id"]: f}, {}))
     assert "覆盖预测长度 HBM/任意层/总数 0/0/1" in text
+
+
+@pytest.mark.parametrize("fault", [None, "bad_epoch", "unready", "dropped", "pending", "no_close", "error"])
+def test_adaptive_post_stop_requires_clean_close_and_verified_live_status(trial, tmp_path, fault):
+    from kvcompass_ascend.store_media import FULL, receipt_digest
+
+    fields = dict(
+        mode=FULL, hbm_bytes=0, dram_bytes=16 * 2**30, media=1, storage=True, protocol="device_rdma"
+    )
+    receipt = dict(fields, arm="adaptive", config_sha256=receipt_digest(fields))
+    (tmp_path / "store-media.json").write_text(json.dumps(receipt))
+    (tmp_path / "vllm.log").write_text(
+        "ock.mmc.local_service.hbm.size is 0, ock.mmc.local_service.dram.size is 17179869184\n"
+    )
+    live = dict(trial.load(tmp_path, "status.json"), closed=False, started_at=1.0, updated_at=2.0)
+    final = dict(live, closed=True, updated_at=3.0, effective_active=False, readiness={"ready": False})
+    if fault == "bad_epoch":
+        live["started_at"] += 0.1
+    if fault == "unready":
+        live["readiness"]["ready"] = False
+    if fault == "dropped":
+        final["counters"] = {"journal_dropped": 1}
+    if fault == "error":
+        final["last_error"] = "error"
+    (tmp_path / "status.json").write_text(json.dumps(final))
+    (tmp_path / "benchmark-status.json").write_text(json.dumps(live))
+    if fault != "no_close":
+        with (tmp_path / "journal.jsonl").open("a") as stream:
+            stream.write(
+                json.dumps(dict(type="close", pid=live["pid"], pending_tracking=int(fault == "pending")))
+                + "\n"
+            )
+    ok, text = trial.summarize(tmp_path, 2, 5)
+    assert ok == (fault is None), text

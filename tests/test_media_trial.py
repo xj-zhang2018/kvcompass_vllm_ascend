@@ -1,7 +1,9 @@
 """Only compare trials with the same physical pool, including unselected DP candidates."""
 
 import json
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from test_compare_store_pair import pair as pair  # pytest fixture
@@ -185,7 +187,7 @@ def test_scan_samples_are_separate_from_completions(trial, tmp_path):
     prepare(trial, tmp_path, "hbm-dram", change=observations)
     passed, text = trial.summarize(tmp_path, 2, 5)
     assert passed and "HBM/DRAM/SSD [32, 2, 0]" in text
-    assert "1/16 GiB" in text and "media=0" in text
+    assert "1/16 GiB" in text and "batch_alloc.media=0" in text
     prepare(trial, tmp_path, "hbm", change=observations)
     passed, text = trial.summarize(tmp_path, 2, 5)
     assert not passed and "禁用层的可读副本" in text
@@ -197,3 +199,101 @@ def test_reject_partial_store_failure(trial, tmp_path):
         f.write("Failed to put 1 keys out of 128\n")
     passed, text = trial.summarize(tmp_path, 2, 5)
     assert not passed and "外池写入失败" in text
+
+
+@pytest.mark.parametrize("offonly", [False, True])
+def test_transport_errors_alone_invalidate_both_arms(trial, tmp_path, monkeypatch, offonly):
+    if offonly:
+        write_receipt(tmp_path, "hbm", offonly=True)
+        monkeypatch.setattr(sys.modules["store_media_check"], "read_profile", trial.read_profile)
+        for name in ("status.json", "journal.jsonl"):
+            (tmp_path / name).unlink()
+    else:
+        prepare(trial, tmp_path)
+    assert trial.summarize(tmp_path, 2, 5, offonly=offonly)[0]
+    with (tmp_path / ("deploy.log" if offonly else "vllm.log")).open("a") as stream:
+        stream.write("ERROR [HYBM device_rdma_transport_manager.cpp:465 WriteRemoteAsync] failed, ret: -2\n")
+    passed, text = trial.summarize(tmp_path, 2, 5, offonly=offonly)
+    assert not passed and "HYBM RDMA" in text and "WriteRemoteAsync=1@L2" in text
+    assert "KV 回载失败" not in text and "KV 外池写入失败" not in text
+
+
+def test_historical_summaries_keep_their_original_gate(trial, tmp_path):
+    data = "WriteRemoteAsync failed, ret: -2\nFailed to put 1 keys out of 4\n"
+    (tmp_path / "vllm.log").write_text(data)
+    passed, text = trial.summarize(tmp_path, 2, 5)
+    assert passed and "传输故障" not in text
+    prepare(trial, tmp_path)
+    with (tmp_path / "vllm.log").open("a") as stream:
+        stream.write(data + "Failed to get 1 keys out of 2\nFailing 1 request(s) due to KV load failure\n")
+    passed, text = trial.summarize(tmp_path, 2, 5)
+    assert not passed and "KV 回载失败" in text and "KV 外池写入失败" in text
+    assert "get=1@" in text and "load_failure=1@" in text
+
+
+def test_transport_cli_counts_lines_without_identifiers(tmp_path):
+    log = tmp_path / "private-location.log"
+    script = Path(__file__).resolve().parents[1] / "scripts" / "store_transport.py"
+
+    def check(code):
+        proc = subprocess.run(
+            [sys.executable, script, "--log", log], capture_output=True, text=True, timeout=5
+        )
+        assert proc.returncode == code
+        for field in ("private", "0x123", str(tmp_path), "HYBM device", "chatcmpl", "scheduler.py"):
+            assert field not in proc.stdout + proc.stderr
+        return proc.stdout
+
+    check(2)
+    log.touch()
+    check(2)
+    log.write_text("ReadRemoteAsync success\nWriteRemoteAsync failed=0\nGetRegAddress ok\n")
+    assert "匹配 0 行" in check(0)
+    data = (
+        "[2026-12-14 04:15:06.348] [HYBM device GetRegAddress] Input address not register, addr:0x123\n"
+        "[HYBM device GetRegAddress] Input address not register, private\n"
+        "[HYBM device CorrectHostRegWr] rAddr not register: size: 49152\n"
+        "[HYBM device CorrectHostRegWr] lAddr not register: size: 49152\n"
+        "[HYBM device RemoteIO] CorrectHostRegWr failed : -2\n"
+        "[HYBM device WriteRemoteAsync] failed, ret: -2 WriteRemoteAsync failed\n"
+        "[HYBM device ReadRemoteAsync] failed, ret: -2\n"
+        "ERROR 12-14 04:15:17 [scheduler.py:3231] Failing 1 request(s) due to KV load failure chatcmpl\n"
+        "Failed to store KV cache for request private\n"
+        "Failed to put 1 keys out of 6. private\n"
+        "Failed to get 1 keys out of 6. private\n"
+    ).encode()
+    log.write_bytes(b"\xff\x1b[0m" + data)
+    text = check(1)
+    assert "匹配 11 行" in text and "GetRegAddress=2@L1(04:15:06)" in text
+    assert "load_failure=1@L8(04:15:17)" in text and "put=2@L9" in text and "get=1@L11" in text
+    for key in ("rAddr", "lAddr", "CorrectHostRegWr", "WriteRemoteAsync", "ReadRemoteAsync"):
+        assert key + "=1@" in text
+    assert log.read_bytes() == b"\xff\x1b[0m" + data
+
+
+def test_transport_reports_ranges_without_exposing_addresses(trial, tmp_path):
+    from store_transport import scan_transport
+
+    def error(start, *, repeat=False):
+        region = "RegMemResult(size=1024, addr: 0x3000, regAddress: 0x4000), "
+        return (
+            "[GetRegAddress] Input address not register, size: 128, map: "
+            + region * (2 if repeat else 1)
+            + ", inputAddr: "
+            + start
+            + "\n"
+        )
+
+    log = tmp_path / "deploy.log"
+    log.write_text(
+        error("0x2fff")
+        + error("0x3400")
+        + error("0x3381")
+        + error("0x3380")
+        + error("0x3300", repeat=True)
+        + error("masked")
+    )
+    text, issues = scan_transport(log)
+    assert issues and "0x" not in text and "1024" not in text
+    for category in ("起点在区间前=1", "起点在区间后=1", "尾部越界=1", "打印区间内=1", "无法判别=2"):
+        assert category in text

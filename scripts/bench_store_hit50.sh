@@ -131,9 +131,17 @@ else
 fi
 if [[ -f "$RUN/store-media.json" ]]; then
     evidence+=(store-media.json)
+    if [[ $arm == adaptive ]]; then
+        # The normal vLLM shutdown hook marks the live status closed and
+        # unready. Preserve this benchmark's final live state for paired audit.
+        cp "$RUN/status.json" "$RUN/benchmark-status.json"
+        evidence+=(benchmark-status.json)
+    fi
 fi
 printf '%s\n' "$rc" > "$RUN/trial.exit"
 python scripts/summarize_store_trial.py "${summary[@]}" | tee "$RUN/summary.txt" || rc=1
+# Preserve a non-zero final outcome even if the AISBench command itself succeeded.
+printf '%s\n' "$rc" > "$RUN/trial.exit"
 tar -czf "$RUN/evidence.tgz" -C "$RUN" "${evidence[@]}" dataset.sha256 \
     metrics.before.prom metrics.after.prom aisbench.stdout.log result.rows.csv commit.txt \
     summary.txt trial.exit

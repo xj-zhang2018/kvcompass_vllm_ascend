@@ -6,6 +6,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from store_media_check import check_v3_dram
 from store_reference import read_profile
 from summarize_store_trial import V3_DATASETS, media_receipt, summarize
 
@@ -65,6 +66,13 @@ def compare(adaptive, offonly, dataset, *, require_throughput=False):
         issues.append("缺少同档物理存储配置回执，不能正式对比")
     elif left and any(left[k] != right[k] for k in ("mode", "config_sha256")):
         return False, "两臂的存储模式或物理配置 SHA-256 不一致，未计算收益"
+
+    for receipt in (left, right):
+        if receipt:
+            try:
+                check_v3_dram(receipt)
+            except ValueError:
+                return False, "当前配对要求 DRAM 固定为 16 GiB，未计算收益"
 
     new, base = metrics(adaptive), metrics(offonly)
     change = [(n - b) * 100 / b for n, b in zip(new, base)]

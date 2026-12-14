@@ -93,3 +93,12 @@ def test_no_gains_for_alias_or_failed_trial(pair):
     (offonly / "result.rows.csv").unlink()
     valid, text = module.compare(adaptive, offonly, "hit80")
     assert not valid and "offonly 无效" in text and "%" not in text
+
+
+@pytest.mark.parametrize("mode", ["hbm-dram", "hbm-dram-ssd"])
+def test_both_matching_8gib_receipts_are_not_the_requested_experiment(pair, monkeypatch, mode):
+    module, adaptive, offonly = pair
+    receipt = dict(mode=mode, dram_bytes=8 * 1024**3, config_sha256="a" * 64)
+    monkeypatch.setattr(module, "media_receipt", lambda *args, **kwargs: receipt)
+    valid, text = module.compare(adaptive, offonly, "hit80")
+    assert not valid and "16 GiB" in text and "未计算收益" in text and "%" not in text

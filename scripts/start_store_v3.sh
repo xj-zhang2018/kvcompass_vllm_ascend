@@ -95,6 +95,20 @@ if (( stop_after )); then
             echo "8811 仍有服务，请暂停切换池配置。" >&2
             exit 1
         fi
+        # An asynchronous store error can arrive after the live summary.
+        # A late fault must also prevent the next arm from being started.
+        if (( exit_code == 0 )) && ! python scripts/store_transport.py --log "$RUN/$log" >"$RUN/transport-final.txt"; then
+            echo 1 >"$RUN/trial.exit"
+            if [[ -f "$RUN/evidence.tgz" ]]; then
+                mv "$RUN/evidence.tgz" "$RUN/evidence-before-stop.tgz"
+            fi
+            mv "$RUN/summary.txt" "$RUN/summary-before-stop.txt"
+            {
+                echo "【本轮无效】停服后传输日志复核失败，暂停后续压测。"
+                cat "$RUN/transport-final.txt"
+            } | tee "$RUN/summary.txt" >&2
+            exit 1
+        fi
         exit "$exit_code"
     }
     trap stop_trial_server EXIT

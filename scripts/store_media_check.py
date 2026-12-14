@@ -13,6 +13,8 @@ from store_reference import RECEIPT, compare, read_profile
 from kvcompass_ascend.store_media import FULL, REDUCED, pool_config
 
 MANIFEST = "store-media.json"
+# Fixed v3 experiment profile. Never resize a pool or rewrite a server config.
+V3_DRAM_BYTES = 16 * 1024**3
 LOCAL = "/usr/local/memcache_hybrid/latest/config/mmc-local.conf"
 BACKEND = Path("distributed/kv_transfer/kv_pool/ascend_store/backend/memcache_backend.py")
 
@@ -26,7 +28,11 @@ def installed_backend():
 
 
 def allocation_medium(path):
-    """Require the exact 0.30 call site, not a comment or a different batch_alloc."""
+    """Check the 0.30 batch_alloc setting as a deployment fingerprint.
+
+    Non-layerwise put uses batch_put_from_layers. This value cannot establish
+    where MemCache actually placed a key or whether its RDMA write succeeded.
+    """
     tree = ast.parse(path.read_bytes())
     calls = [
         call
@@ -48,8 +54,19 @@ def allocation_medium(path):
     raise ValueError("cannot verify MemcacheBackend.batch_alloc media in vLLM-Ascend 0.30")
 
 
+def check_v3_dram(fields):
+    # HBM-only has no DRAM by definition. Keep historical logs readable and
+    # validate the experiment at launch, verification and pair comparison.
+    if fields["mode"] != "hbm" and fields["dram_bytes"] != V3_DRAM_BYTES:
+        raise ValueError(
+            f"v3 {fields['mode']} requires 16 GiB DRAM, got {fields['dram_bytes']} bytes. "
+            "No configuration has been changed."
+        )
+
+
 def current(mode):
     fields = pool_config(os.getenv("MMC_LOCAL_CONFIG_PATH", LOCAL), mode)
+    check_v3_dram(fields)
     if allocation_medium(installed_backend()) != fields["media"]:
         raise ValueError(f"MemcacheBackend.batch_alloc must use media={fields['media']} for {mode}")
     return fields

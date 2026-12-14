@@ -10,7 +10,10 @@ import pytest
 
 
 @pytest.mark.parametrize("arm", ["offonly", "adaptive"])
-@pytest.mark.parametrize("mode,bench_rc", [("hbm", 0), ("hbm-dram", 0), ("hbm-dram-ssd", 0), ("hbm", 7)])
+@pytest.mark.parametrize(
+    "mode,bench_rc",
+    [("hbm", 0), ("hbm-dram", 0), ("hbm-dram-ssd", 0), ("hbm", 7), ("hbm-dram", "late_error")],
+)
 def test_stop_after_benchmark_only_owns_child(tmp_path, arm, mode, bench_rc):
     root = Path(__file__).resolve().parents[1]
     scripts = tmp_path / "scripts"
@@ -21,12 +24,18 @@ def test_stop_after_benchmark_only_owns_child(tmp_path, arm, mode, bench_rc):
         """if [[ $1 == --check-dataset ]]; then exit 0; fi
 test -f "$RUN/live" || exit 99
 echo "$@" > "$RUN/bench.args"
+echo live > "$RUN/summary.txt"
+touch "$RUN/evidence.tgz"
 exit "$BENCH_RC"
 """
     )
     for name, code in {
         "git": "echo abc123",
         "python": """echo "$@" >> "$RUN/checks"
+if [ "$1" = scripts/store_transport.py ]; then
+    test -f "$RUN/stopped" || exit 2
+    if [ "$LATE_ERROR" = 1 ]; then echo transport-error; exit 1; fi
+fi
 if [ "$1" = scripts/check_store_service.py ]; then touch "$RUN/execution-verified.json"; fi""",
         "curl": 'test -f "$RUN/live"',
         "setsid": """trap 'rm -f "$RUN/live"; touch "$RUN/stopped"; exit 0' TERM
@@ -44,7 +53,13 @@ while true; do sleep 0.05; done""",
         (tmp_path / name).write_text("stub\n")
     run = tmp_path / "new run"
     run.mkdir()
-    env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"], BENCH_RC=str(bench_rc))
+    late = bench_rc == "late_error"
+    env = dict(
+        os.environ,
+        PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+        BENCH_RC="0" if late else str(bench_rc),
+        LATE_ERROR=str(int(late)),
+    )
     opts = ["--media", mode] + (["--offonly"] if arm == "offonly" else [])
     cmd = ["bash", launch, *opts, "--stop-after-benchmark", run]
     invalid = subprocess.run(cmd, env=env, timeout=5, capture_output=True)
@@ -52,7 +67,13 @@ while true; do sleep 0.05; done""",
     result = subprocess.run(
         [*cmd, tmp_path, tmp_path / "ds"], env=env, timeout=8, text=True, capture_output=True
     )
-    assert result.returncode == bench_rc, result.stderr
+    assert result.returncode == (1 if late else bench_rc), result.stderr
+    if late:
+        assert (run / "trial.exit").read_text().strip() == "1"
+        assert "transport-error" in (run / "summary.txt").read_text()
+        assert (run / "evidence-before-stop.tgz").exists()
+    else:
+        assert (run / "summary.txt").read_text().strip() == "live"
     graph, compilation, spec, *limits = (run / "settings").read_text().splitlines()
     assert graph == "graph" and json.loads(compilation)["cudagraph_mode"] == "FULL_DECODE_ONLY"
     assert json.loads(spec) == {"method": "mtp", "num_speculative_tokens": 3, "enforce_eager": True}

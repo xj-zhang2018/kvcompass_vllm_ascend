@@ -13,6 +13,7 @@ from audit_store_routing import aisbench_evidence, assess, is_count, selected
 from prometheus_client.parser import text_string_to_metric_families
 from store_media_check import MANIFEST, verify_logs
 from store_reference import read_profile
+from store_transport import scan_transport
 
 from kvcompass_ascend.store_media import FULL, REDUCED, receipt_digest
 
@@ -264,18 +265,17 @@ def check_media(receipt, rows, status, report, business, workers, lines, issues)
 
 def execution(run, offonly, lines, issues):
     log = run / ("deploy.log" if offonly else "vllm.log")
-    with log.open(encoding="utf-8", errors="replace") as stream:
-        explicit = (run / MANIFEST).is_file()
-        load_failed = put_failed = False
-        for line in stream:
-            if "due to KV load failure" in line or "Failed to get " in line and "keys out of" in line:
-                load_failed = True
-            if explicit and "Failed to put " in line and "keys out of" in line:
-                put_failed = True
-        if load_failed:
-            issues.append("KV 回载失败")
-        if put_failed:
-            issues.append("KV 外池写入失败")
+    if (run / MANIFEST).is_file():
+        transport, failures = scan_transport(log)
+        lines.append(transport)
+        issues.extend(failures)
+    else:
+        with log.open(encoding="utf-8", errors="replace") as stream:
+            if any(
+                "due to KV load failure" in line or "Failed to get " in line and "keys out of" in line
+                for line in stream
+            ):
+                issues.append("KV 回载失败")
     profile = read_profile(log)
     spec = profile["speculative_config"]
     graph = profile["compilation_config"].get("cudagraph_mode", "NONE")
@@ -504,15 +504,43 @@ def admission_lines(business, finished, fallbacks):
 
 def routing(run, window, expected, tokens, concurrency, workers, lines, issues, *, receipt=None):
     status = load(run, "status.json")
+    with (run / "journal.jsonl").open(encoding="utf-8") as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
+    if receipt and status.get("closed") is True:
+        # close() sets readiness/effective_active to false by design. Only
+        # accept the final live snapshot for an orderly close of this epoch.
+        live = load(run, "benchmark-status.json")
+        identity = (
+            "pid",
+            "started_at",
+            "config_sha256",
+            "store_routing",
+            "mode",
+            "store_media_mode",
+            "store_media_config_sha256",
+        )
+        if (
+            not rows
+            or rows[-1]["type"] != "close"
+            or rows[-1].get("pending_tracking") != 0
+            or sum(row["type"] == "close" for row in rows) != 1
+            or status.get("last_error")
+            or status.get("counters", {}).get("journal_dropped")
+            or live.get("closed") is not False
+            or live.get("last_error")
+            or any(live.get(key) != status.get(key) for key in identity)
+            or not live["started_at"] <= live["updated_at"] <= status["updated_at"]
+        ):
+            raise ValueError("unverified final benchmark epoch")
+        status = live
     if (
-        status["mode"] != "active"
+        status.get("closed")
+        or status["mode"] != "active"
         or status["effective_active"] is not True
         or status["readiness"]["ready"] is not True
         or status["shared_store_verified"] is not True
     ):
         issues.append("服务未保持 active 或共享池验证失败")
-    with (run / "journal.jsonl").open(encoding="utf-8") as stream:
-        rows = [json.loads(line) for line in stream if line.strip()]
     # No service probes or pinned traffic in this protocol. Audit the entire epoch again.
     report = assess(rows, status, tokens, expected, aisbench=window)
     # The engine keeps refreshing its directory and status.json while we read.
@@ -625,7 +653,7 @@ def summarize(
             verify_logs(run, receipt, offonly=offonly)
             lines.append(
                 f"MemCache 实际分配 HBM/DRAM {receipt['hbm_bytes'] / 2**30:g}/"
-                f"{receipt['dram_bytes'] / 2**30:g} GiB，media={receipt['media']}，"
+                f"{receipt['dram_bytes'] / 2**30:g} GiB，batch_alloc.media={receipt['media']}，"
                 f"storage.enabled={str(receipt['storage']).lower()}"
             )
             if offonly:

@@ -18,7 +18,7 @@ from kvcompass_ascend.store_tiers import StoreTierObserver
 def configure(monkeypatch, tmp_path, mode, dram=None):
     h = int(mode != FULL)
     if dram is None:
-        dram = {"hbm": 0, "hbm-dram": 8, FULL: 16}[mode]
+        dram = {"hbm": 0, "hbm-dram": 16, FULL: 16}[mode]
     path = tmp_path / "mmc-local.conf"
     path.write_text(
         "# ock.mmc.local_service.storage.enabled = true\n"
@@ -60,7 +60,7 @@ def test_validate_physical_configuration(tmp_path, monkeypatch, mode):
 
 
 def test_hbm_dram_capacity_is_not_assumed(tmp_path, monkeypatch):
-    old = pool_config(configure(monkeypatch, tmp_path, "hbm-dram"), "hbm-dram")
+    old = pool_config(configure(monkeypatch, tmp_path, "hbm-dram", 8), "hbm-dram")
     path = configure(monkeypatch, tmp_path, "hbm-dram", 16)
     new = pool_config(path, "hbm-dram")
     assert old["config_sha256"] != new["config_sha256"]
@@ -239,3 +239,25 @@ def test_trial_launch_verify_and_config_drift(cfg, tools, tmp_path, monkeypatch,
 def test_reject_unverifiable_backend(tmp_path, monkeypatch, tools, expr):
     with pytest.raises(ValueError, match="batch_alloc"):
         tools.allocation_medium(backend(tmp_path, monkeypatch, tools, expr))
+
+
+@pytest.mark.parametrize("mode", ["hbm-dram", FULL])
+@pytest.mark.parametrize("size", [8, 12, 14, 32])
+def test_v3_capacity_guard_before_launch_and_on_drift(tools, tmp_path, monkeypatch, mode, size):
+    medium = int(mode == FULL)
+    backend(tmp_path, monkeypatch, tools, medium)
+    conf = configure(monkeypatch, tmp_path, mode, size)
+    before = conf.read_bytes()
+    for offonly in (True, False):
+        with pytest.raises(ValueError, match="requires 16 GiB"):
+            tools.prepare(tmp_path, mode, offonly)
+        assert not (tmp_path / tools.MANIFEST).exists()
+        assert conf.read_bytes() == before
+
+    configure(monkeypatch, tmp_path, mode, 16)
+    receipt = tools.prepare(tmp_path, mode, True)
+    assert receipt["dram_bytes"] == 17179869184
+    configure(monkeypatch, tmp_path, mode, size)
+    with pytest.raises(ValueError, match="requires 16 GiB"):
+        tools.verify(tmp_path, offonly=True)
+    assert conf.read_bytes() == before
