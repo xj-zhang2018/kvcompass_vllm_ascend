@@ -12,7 +12,7 @@ from test_engine_state import layout
 from test_host_shm_calibration import shm_rows
 
 from kvcompass_ascend.config import Config
-from kvcompass_ascend.store_media import BUSINESS, LOCAL, SHM_FULL, business_fields, pool_config
+from kvcompass_ascend.store_media import BUSINESS, LOCAL, SHM, SHM_FULL, business_fields, pool_config
 
 
 @pytest.fixture
@@ -162,8 +162,8 @@ def gauge(n=3456):
     )
 
 
-@pytest.mark.parametrize("mode", BUSINESS)
-def test_bootstrap_calibration_active_and_control(matrix, tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode, negative", [(m, False) for m in BUSINESS] + [(SHM, True), (SHM_FULL, True)])
+def test_bootstrap_calibration_active_and_control(matrix, tmp_path, monkeypatch, mode, negative):
     import serve_store_tiers as launcher
     import store_media_check as check
     from business_pool import endpoints, write_profiles
@@ -209,15 +209,31 @@ def test_bootstrap_calibration_active_and_control(matrix, tmp_path, monkeypatch,
         measure.write_text(json.dumps(cfg.to_dict()))
         launcher.launch("measure", measure, work / "measure", media=mode)
         rows = shm_rows(mode)
+        if negative:
+            from test_receive_calibration import timed
+
+            for row in timed(rows):
+                if row["tier"] == "dram":
+                    row["ttft_ms"] = 25
         for row in rows:
             row.update(config_sha256=cfg.fingerprint(), model=cfg.served_model)
         (work / "samples.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
         costs = fit(rows, media=mode)
+        if negative:
+            assert "实测接收等待" in next(matrix.price_lines(costs))
+            assert costs["gamma_ms_per_token"] == pytest.approx(0.002)
         (work / "reload.json").write_text(json.dumps(costs))
         cfg = generate_config(cfg, text, store_costs=costs)
     active = work / "active.json"
     active.write_text(json.dumps(cfg.to_dict()))
     check_calibration(observed, active)
+    if negative:
+        wrong = json.loads(json.dumps(costs))
+        wrong["fit_quality"]["dram"]["price_source"] = "paired_ttft"
+        (work / "reload.json").write_text(json.dumps(wrong))
+        with pytest.raises(ValueError, match="measurement pairs"):
+            check.seal_business_calibration(work, mode)
+        (work / "reload.json").write_text(json.dumps(costs))
     check.seal_business_calibration(work, mode)
     for off in (True, False):
         run = work / ("plain" if off else "adaptive")
@@ -261,7 +277,10 @@ def test_six_runs_stop_then_resume_and_extend(matrix, monkeypatch, tmp_path):
     def stage(root, mode, *args):
         work = root / mode
         work.mkdir(exist_ok=True)
-        (work / "reload.json").write_text('{"ssd_gamma_ms_per_token":0.04,"gamma_ms_per_token":0.01}')
+        if mode != LOCAL:
+            from calibrate_store_tiers import fit
+
+            (work / "reload.json").write_text(json.dumps(fit(shm_rows(mode), media=mode)))
         mode_order.append(mode)
         return work
 
@@ -416,3 +435,38 @@ def test_epoch_health_includes_warmup_even_if_final_status_recovers(matrix):
             dict(dispatch, fallback_reason="stale_events"),
         ]
     ) == (True, 1, 1, 1)
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_compiler_scratch_owned_until_exit(matrix, monkeypatch, tmp_path, rc):
+    import sys
+    from contextlib import nullcontext
+
+    base = tmp_path / "local"
+    env = dict(os.environ, KVCOMPASS_TRIAL_OUTPUT_BASE=str(base), VLLM_CACHE_ROOT="inherited")
+    log = tmp_path / "log"
+    command = [
+        sys.executable,
+        "-c",
+        "import os,pathlib; p=pathlib.Path(os.environ['KVCOMPASS_TRIAL_COMPILE_DIR']);"
+        "print(p); (p/'artifact').touch(); raise SystemExit(" + str(rc) + ")",
+    ]
+    with pytest.raises(subprocess.CalledProcessError) if rc else nullcontext():
+        matrix.run_owned(command, env, log)
+    owned = Path(log.read_text().strip())
+    assert owned.parent == base.resolve() and not owned.exists()
+    assert env["VLLM_CACHE_ROOT"] == "inherited" and "KVCOMPASS_TRIAL_COMPILE_DIR" not in env
+
+
+def test_calibration_failure_reports_only_counts_and_categories(matrix, tmp_path):
+    log = tmp_path / "host-shm.7.fit.log"
+    work = tmp_path / "host-shm.7"
+    (work / "measure").mkdir(parents=True)
+    log.write_text("private ID: stale_or_unrelated_receive")
+    (work / "measure/vllm.log").write_text("private URI: too many values to unpack (expected 20)")
+    (work / "samples.jsonl").write_text(
+        '{"tier":"hbm"}\n{"tier":"dram","receive":{"request_id":"private"}}\n{"tier":"dram"}\n'
+    )
+    text = " ".join(matrix.calibration_failure(log))
+    assert "计时 1/2" in text and "代际不符" in text and "编译工件" in text
+    assert "private" not in text and str(tmp_path) not in text

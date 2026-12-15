@@ -622,6 +622,18 @@ class EngineRegistry:
                     "caught_up": caught_up,
                     "progress": self.progress,
                 }
+            if kind == "measure_receive" and hasattr(self, "measure_receive"):
+                # The isolated calibration service publishes one detached receipt by
+                # replacement. Never read scheduler objects in the state server.
+                row = self.measure_receive
+                if body.get("epoch") != self.epoch or not body.get("request_id"):
+                    return {**result, "error": "missing_receive_identity"}
+                if row is not None:
+                    if row["request_id"] != body["request_id"] or row["generation"] != self.clear_generation:
+                        return {**result, "error": "stale_or_unrelated_receive"}
+                    if row.get("error"):
+                        return {**result, "error": row["error"]}
+                return {**result, "receive": row}
             return {**result, "error": "unsupported_operation"}
 
 

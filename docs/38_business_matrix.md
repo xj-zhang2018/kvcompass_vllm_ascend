@@ -10,6 +10,26 @@
 
 主模型 FULL_DECODE_ONLY，MTP3 仅草稿模型 eager，启用 prefix caching，显存利用率 0.9，最大长度 262144，批预算 4096，最大序列数 128。沿用已验证的单机图捕获尺寸、RoPE、CPU 绑核和多模态缓存 0。每种模式两臂的执行参数必须与各自 bootstrap 日志一致。调度臂使用检查调度器及 EngineState，对照臂不启用它们。仅 HBM 对照不注入 KV 传输配置。
 
+## 本轮仅补测两级
+
+已通过旧版仅 HBM 和三级快验时，在新版的干净仓库和原推理环境执行下列命令。它会建立新的独立校准和同版本配对，旧结果保留原版本标识。要验证新版本三种模式，直接按下一节运行全部三组，无需先跑本节。
+
+```bash
+python -m pip install --no-deps --no-build-isolation -e .
+export BUSINESS_ROOT="$PWD/logs/dram-$(git rev-parse --short=12 HEAD)"
+bash scripts/run_business_matrix.sh --reuse-idle-meta --modes host-shm --hits hit80 --repeats 1
+cat "$BUSINESS_ROOT/report.txt"
+```
+
+在同一终端复用该配置单独拉起调度服务可执行 `bash scripts/run_business_matrix.sh --reuse-idle-meta --serve host-shm`。测试使用原始 hit80 228 条。新数据集、容量扫描和其他版本的结果不能追加到这次配对。
+
+### 代价和证据
+
+- 两级和三级在校准透传阶段记录外池请求从成功分配到引擎确认接收的单调时钟间隔。此值包含主机调度等待。只保留当前独占请求的记录，完成后按请求、DP、引擎代际、实际回载 token 数和请求窗口复核。正常压测和服务不安装计时钩子。
+- 两级优先使用覆盖完整的接收等待。三级按介质保留有效的正 TTFT 差斜率，非正时才对该介质采用完整接收等待。各长度分别取中位数，再按原有过原点模型拟合。每层只用一种计时来源，不裁剪负值，不混用跨模式价格。若接收计时缺失且配对斜率非正，或发生错请求、回载失败、缺片等，拒绝生成价格。旧版没有记录这些时钟，不能从失败样本还原接收等待。
+- `report.txt` 同时给出定价来源、原始 TTFT 斜率、接收计时覆盖。默认三档各三次，完整覆盖为 9/9。原始计时在 `samples.jsonl`，按长度的诊断在 `reload.json` 的 `fit_quality` 中，启动时复算并核对。
+- 各阶段和实验臂独立使用新建的 `VLLM_CACHE_ROOT`。矩阵仅在本轮进程退出且 8811 释放后回收本轮私有目录。无需全局清缓存看护，避免外部程序在编译期间并发删除工件。每个启动日志记录 `VLLM_CACHE_ISOLATION` 便于核查。
+
 ## 在已部署的专用测试环境运行
 
 1. 进入本分支的干净工作目录，使用已安装 vLLM-Ascend 0.30 的 Python 环境。确保八卡独占、8811 空闲。两个 host_shm 模式要求已有至少 200000 个 2 MiB 大页及至少 512 GiB 的 /dev/shm。脚本只检查，不修改系统设置。使用现有 mmc-local.conf 与 mmc-meta.conf 作模板，沿用 DirStore 容量和所在磁盘。需有可写的 dir_store.base_path 及足够剩余空间。

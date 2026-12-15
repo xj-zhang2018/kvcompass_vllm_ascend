@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import tempfile
 from pathlib import Path
 
 from kvcompass_ascend.config import Config
@@ -18,6 +19,30 @@ from kvcompass_ascend.store_media import (
     SHM,
     SHM_FULL,
 )
+
+
+def _isolate_compile_cache(env, run, media, arm):
+    """Give one vllm serve process tree a fresh cache, including retries of the same arm."""
+    # vLLM derives torch_compile_cache (including AOT) from VLLM_CACHE_ROOT.
+    # AscendCompiler.load follows saved artifact paths, so never seed from a
+    # previous run. An explicit cache_dir would bypass this isolation.
+    compilation = json.loads(env.get("COMPILATION_CONFIG") or "{}")
+    if compilation.get("cache_dir") or compilation.get("local_cache_dir"):
+        raise ValueError("business launches require default compilation cache paths")
+    parent = env.pop("KVCOMPASS_TRIAL_COMPILE_DIR", None)
+    if parent is not None and not parent.strip():
+        raise ValueError("empty KVCOMPASS_TRIAL_COMPILE_DIR")
+    # The matrix owns the temporary parent until all children exit. When
+    # launched directly, keep artifacts with this run instead of deleting
+    # anything while EngineCore workers might still be using them.
+    base = Path(parent).resolve(strict=True) if parent is not None else run
+    root = tempfile.mkdtemp(prefix="vllm-cache.", dir=base)
+    env.pop("VLLM_COMPILE_CACHE_DIR", None)
+    env["VLLM_CACHE_ROOT"] = root
+    # Both control and adaptive logs are archived. Record the launch setting,
+    # not a claim that a particular graph was compiled or a cache hit occurred.
+    record = dict(mode=media, arm=arm, VLLM_CACHE_ROOT=root, temporary_parent=parent is not None)
+    print("VLLM_CACHE_ISOLATION " + json.dumps(record), flush=True)
 
 
 def launch(phase, path, run, *, media=None, offonly=False):
@@ -126,6 +151,10 @@ def launch(phase, path, run, *, media=None, offonly=False):
             current(media), arm=("offonly" if offonly else "adaptive") if phase == "active" else phase
         ):
             raise ValueError("store media preflight receipt changed")
+        if phase == "active" and not offonly and routing != "adaptive":
+            raise ValueError("explicit media trials require adaptive routing")
+        if media in BUSINESS:
+            _isolate_compile_cache(env, run, media, receipt["arm"])
         if offonly:
             # Same connector, same graph and MTP settings. No KVCompass
             # routing, Inspect scheduler, EngineState or KV event injection.
@@ -138,8 +167,6 @@ def launch(phase, path, run, *, media=None, offonly=False):
                 KVCOMPASS_ENGINE_STATE_ENABLED="0",
             )
             return env
-        if phase == "active" and routing != "adaptive":
-            raise ValueError("explicit media trials require adaptive routing")
         if media in REDUCED:
             env[MODE_ENV] = media
             env[DIGEST_ENV] = receipt["config_sha256"]

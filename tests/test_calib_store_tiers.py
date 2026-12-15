@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from kvcompass_ascend.store_media import SHM, SHM_FULL, business_fields
+
 
 @pytest.fixture
 def calibration(monkeypatch):
@@ -155,9 +157,18 @@ def test_refuses_unsupported_costs(calibration, fault):
 
 
 @pytest.mark.parametrize("engine_restarted", [False, True])
+@pytest.mark.parametrize("media", [None, SHM, SHM_FULL])
 def test_real_sse_and_journal_feedback_with_pool_snapshots(
-    calibration, cfg, monkeypatch, tmp_path, engine_restarted
+    calibration, cfg, monkeypatch, tmp_path, engine_restarted, media
 ):
+    import store_media_check
+
+    from kvcompass_ascend import measure_receive
+
+    if media:
+        monkeypatch.setattr(store_media_check, "current", business_fields)
+        cfg.namespace = f"{cfg.served_model}:{media}:test"
+    receipt = {}
     tokens = [1, 2, 3, 4, 6]
     cfg.engine_state_enabled = cfg.engine_state_offload = True
     cfg.validate()
@@ -202,7 +213,8 @@ def test_real_sse_and_journal_feedback_with_pool_snapshots(
         journal=journal,
         manifest=manifest,
         rank=0,
-        tier="ssd",
+        tier="dram" if media == SHM else "ssd",
+        media=media,
         hit_tokens=None,
         pair="a",
         samples=tmp_path / "samples.jsonl",
@@ -221,9 +233,13 @@ def test_real_sse_and_journal_feedback_with_pool_snapshots(
             pass
 
         def media(self, keys):
+            if media == SHM:
+                return {"a": {"DRAM"}}
             return {"a": {"DRAM", "SSD"} if self.nget else {"SSD"}}
 
         def counters(self):
+            if media == SHM:
+                return dict(get_hit_dram=3 + self.nget, get_hit_ssd=0, rewarm=0, rewarm_fail=0)
             return dict(get_hit_dram=3, get_hit_ssd=self.nget, rewarm=self.nget, rewarm_fail=0)
 
     monkeypatch.setitem(sys.modules, "store_calibration_pool", SimpleNamespace(StorePool=Pool))
@@ -234,6 +250,11 @@ def test_real_sse_and_journal_feedback_with_pool_snapshots(
             assert config is cfg and rank == 0
 
         async def call(self, payload):
+            if payload["op"] == "measure_receive":
+                assert media and payload == dict(
+                    op="measure_receive", epoch="epoch1", request_id=receipt["request_id"]
+                )
+                return {"receive": receipt}
             assert payload == {"op": "hello", "epoch": "epoch1"}
             probes.append(payload)
             if engine_restarted and len(probes) == 2:
@@ -243,6 +264,7 @@ def test_real_sse_and_journal_feedback_with_pool_snapshots(
             pass
 
     monkeypatch.setattr(calibration, "StateClient", State)
+    monkeypatch.setattr(measure_receive, "StateClient", State)
 
     def handle(request):
         if request.url.path == "/health":
@@ -251,6 +273,14 @@ def test_real_sse_and_journal_feedback_with_pool_snapshots(
         assert request.headers["X-data-parallel-rank"] == "0" and input_json["prompt"] == tokens
         Pool.nget += 1
         rid = "cmpl-" + input_json["request_id"] + "-0"
+        receipt.update(
+            request_id=rid,
+            rank=0,
+            engine_epoch="epoch1",
+            started_ns=time.monotonic_ns(),
+            prompt_tokens=len(tokens),
+            external_tokens=4,
+        )
         event = dict(
             type="dispatch", dispatch_rank=0, request_id=rid, pid=3, monotonic_ns=time.monotonic_ns()
         )
@@ -264,6 +294,7 @@ def test_real_sse_and_journal_feedback_with_pool_snapshots(
             actual_external_cached_tokens=4,
         )
         journal.write_text(json.dumps(event) + "\n" + json.dumps(end) + "\n")
+        receipt["completed_ns"] = time.monotonic_ns()
         output = {
             "choices": [{"text": "x"}],
             "usage": {
@@ -283,7 +314,14 @@ def test_real_sse_and_journal_feedback_with_pool_snapshots(
         calibration.run_request(args, cfg, client, tokens)
     row = json.loads(args.samples.read_text())
     assert row["ttft_ms"] > 0
-    assert row["media_before"] == {"SSD": 1} and row["media_after"] == {"DRAM+SSD": 1}
+    if media == SHM:
+        assert row["media_before"] == row["media_after"] == {"DRAM": 1}
+    else:
+        assert row["media_before"] == {"SSD": 1} and row["media_after"] == {"DRAM+SSD": 1}
+    if media:
+        assert calibration.verified_receive_ms(row, media) > 0
+    else:
+        assert "receive" not in row
     assert row["config_sha256"] == cfg.fingerprint() and row["external_tokens"] == 4
     assert len(probes) == 2 and row["engine_epoch"] == "epoch1" and row["api_pid"] == 3
 

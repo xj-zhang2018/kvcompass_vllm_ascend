@@ -15,7 +15,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from business_pool import Pools, stop_child
+from business_pool import Pools, scratch_dir, stop_child
 from compare_store_pair import compare, metrics
 from prepare_store_media import _digest
 from store_media_check import verify_business_calibration
@@ -133,8 +133,16 @@ def preflight(args, pools, env):
 
 def run_owned(cmd, env, log):
     print("启动", log, flush=True)
-    with log.open("x") as output:
-        proc = subprocess.Popen(cmd, env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+    # Keep all compile artifacts local to this owned subprocess tree. Each
+    # server (including bootstrap and measure) gets its own subdirectory.
+    # Avoid /tmp on hosts with a small tmpfs or a noexec mount.
+    base = Path(env.get("KVCOMPASS_TRIAL_OUTPUT_BASE", "/root/matrix_outputs"))
+    base.mkdir(parents=True, exist_ok=True)
+    with scratch_dir(base) as parent, log.open("x") as output:
+        child = dict(env, KVCOMPASS_TRIAL_COMPILE_DIR=str(parent.resolve()))
+        proc = subprocess.Popen(
+            cmd, env=child, stdout=output, stderr=subprocess.STDOUT, start_new_session=True
+        )
         try:
             rc = proc.wait()
         finally:
@@ -241,6 +249,63 @@ def run_pair(work, mode, hit, repeat, args, ds, pools, env):
     return "\n".join([*brief, result]), [metrics(runs[k]) for k in ("offonly", "adaptive")]
 
 
+def price_lines(costs):
+    for tier, detail in costs["fit_quality"].items():
+        source = {"receive_wait": "实测接收等待", "paired_ttft": "配对 TTFT 差"}[detail["price_source"]]
+        rate = costs["gamma_ms_per_token" if tier == "dram" else "ssd_gamma_ms_per_token"]
+        yield (
+            f"{tier.upper()} 定价 {source} {rate:.7g} ms/token，"
+            f"原始 TTFT 斜率 {detail['paired_slope_ms_per_token']:.7g}，"
+            f"接收计时 {detail['receive_samples']}/{detail['external_samples']}"
+        )
+
+
+def calibration_failure(log):
+    """Return only bounded categories and counts. Do not export URLs, IDs, keys or raw exceptions."""
+    work = log.parent / log.name.removesuffix(".fit.log")
+    marks = {
+        "too many values to unpack": "编译工件参数数量不符",
+        "no positive finite reload slope": "无有效正斜率和完整接收计时",
+        "stale_or_unrelated_receive": "回载计时与请求或代际不符",
+        "receive allocation outside": "分配时间不在请求窗口",
+        "receive completion outside": "回载完成时间不在请求窗口",
+        "failed_receive": "引擎回载失败",
+        "ambiguous_receive": "回载确认不唯一",
+        "preempted_receive": "回载发生抢占",
+        "unsupported_operation": "检查 EngineCore 计时接口与代码版本",
+        "partial, mixed, or missing": "各介质命中长度不符",
+        "counters contradict": "命中或回温计数不符",
+        "startup timed out": "服务启动超时",
+    }
+    matched = set()
+    for path in (log, work / "bootstrap/vllm.log", work / "measure/vllm.log"):
+        if not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 262144))
+            tail = stream.read().decode(errors="replace")
+        matched.update(reason for key, reason in marks.items() if key in tail)
+    if matched:
+        yield "校准日志信号　" + "、".join(sorted(matched))
+    samples = work / "samples.jsonl"
+    if samples.is_file():
+        counts = {"dram": [0, 0], "ssd": [0, 0]}
+        with samples.open("rb") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    tier = row.get("tier")
+                    if tier in counts:
+                        counts[tier][0] += int(bool(row.get("receive")))
+                        counts[tier][1] += 1
+                except (ValueError, TypeError, AttributeError):
+                    yield "校准样本文件包含不完整记录"
+                    break
+        for tier, (timed, total) in counts.items():
+            if total:
+                yield f"{tier.upper()} 已保存接收计时 {timed}/{total}"
+
+
 def write_report(root, lines, results):
     table = []
     for (mode, hit), pairs in results.items():
@@ -330,6 +395,8 @@ def run(args):
                     f"回载 ms/token　DRAM {costs['gamma_ms_per_token']:.6g}　"
                     + (f"SSD {costs['ssd_gamma_ms_per_token']:.6g}" if mode == SHM_FULL else "SSD 关闭")
                 )
+                lines.extend(price_lines(costs))
+            write_report(root, lines, results)
             for rep in range(1, args.repeats + 1):
                 for hit, ds in datasets.items():
                     result, pair = run_pair(work, mode, hit, rep, args, ds, pools, env)
@@ -344,9 +411,8 @@ def run(args):
                     root.glob(f"{mode}.*/{mode}.*.launch.log"), key=lambda p: p.stat().st_mtime, default=None
                 )
                 if exc.cmd[1] == "scripts/business_calibration.py":
-                    recent = max(
-                        root.glob(f"{mode}.*.fit.log"), key=lambda p: p.stat().st_mtime, default=None
-                    )
+                    recent = root / (Path(exc.cmd[exc.cmd.index("--work") + 1]).name + ".fit.log")
+                    lines.extend(calibration_failure(recent))
                 if recent:
                     lines.append(f"日志文件 {recent.name}")
                     print("失败日志", recent, file=sys.stderr, flush=True)

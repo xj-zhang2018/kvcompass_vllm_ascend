@@ -208,7 +208,16 @@ def install_engine_state(
 
             store_progress = StoreProgress(native_hbm=not offload)
     if offload:
-        observe_offload_admission(scheduler, registry, store_progress)
+        admission = store_progress
+        if (
+            modern
+            and configured_store_mode() == "baseline"
+            and os.getenv("KVCOMPASS_ACTIVE_PASSTHROUGH") == "1"
+        ):
+            from .measure_receive import install_receive_probe
+
+            admission = install_receive_probe(scheduler, registry)
+        observe_offload_admission(scheduler, registry, admission)
         registry.progress = {"available": False, "reason": "store progress disabled"}
     cursors, retired = {}, {}
 

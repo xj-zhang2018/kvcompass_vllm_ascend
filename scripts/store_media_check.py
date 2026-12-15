@@ -107,7 +107,17 @@ def calibration_manifest(work, fields):
         raise ValueError("business bootstrap is not from this physical mode")
     if mode in (SHM, SHM_FULL):
         files.extend(["measure.json", "samples.jsonl", "reload.json"])
+        from calibrate_store_tiers import fit
+
         reload = json.loads((work / "reload.json").read_text())
+        # A receipt must bind the price and its source to real request pairs.
+        # JSON round-trip normalizes the integer length keys to strings.
+        rows = (
+            json.loads(line) for line in (work / "samples.jsonl").read_text().splitlines() if line.strip()
+        )
+        replay = json.loads(json.dumps(fit(rows, media=mode), allow_nan=False))
+        if reload != replay:
+            raise ValueError("host_shm price report differs from the recorded measurement pairs")
         if (
             reload.get("store_media_mode") != mode
             or (mode == SHM and reload.get("ssd_calibrated") is not False)
